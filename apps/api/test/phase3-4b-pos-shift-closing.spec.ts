@@ -200,6 +200,7 @@ describe(
 
       // 4. Create Complete Standard Chart of Accounts for Legal Entity 1 (clear Phase 4B auto-provisioned COA first)
       await resetTestEntityCoa(dbService, sysCtx, legalEntity1Id);
+      await resetTestEntityCoa(dbService, sysCtx, legalEntity2Id);
       await accountingService.createAccount(sysCtx, {
         legalEntityId: legalEntity1Id,
         accountCode: '411000',

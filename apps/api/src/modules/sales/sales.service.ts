@@ -1035,6 +1035,23 @@ export class SalesService {
           return row;
         });
         if (existingByKey) {
+          const reqSubtotal = (dto.lines || []).reduce(
+            (sum, l) =>
+              sum +
+              parseFloat(l.quantity || '0') * parseFloat(l.unitPrice || '0') -
+              parseFloat(l.discountAmount || '0'),
+            0
+          );
+          const existingSubtotal = parseFloat(existingByKey.subtotal || '0');
+          if (
+            existingByKey.legalEntityId !== dto.legalEntityId ||
+            existingByKey.branchId !== dto.branchId ||
+            Math.abs(reqSubtotal - existingSubtotal) > 0.01
+          ) {
+            throw new ConflictException(
+              `Idempotency key '${dto.idempotencyKey}' already used for order '${existingByKey.orderNumber}'`
+            );
+          }
           return existingByKey;
         }
       }

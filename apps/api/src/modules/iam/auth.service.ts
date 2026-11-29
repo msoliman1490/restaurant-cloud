@@ -38,7 +38,7 @@ import {
   VerifyContactRequest,
 } from '@restaurant-cloud/shared-contracts';
 import { TenantContext, TenantStatus } from '@restaurant-cloud/domain-kernel';
-import { eq, and, or, isNull, desc, gt, inArray } from 'drizzle-orm';
+import { eq, and, or, isNull, desc, gt, inArray, sql } from 'drizzle-orm';
 
 @Injectable()
 export class AuthService {
@@ -86,72 +86,81 @@ export class AuthService {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    // 3. Find User Memberships
-    const memberships = await db
-      .select({
-        membershipId: userMemberships.id,
-        tenantId: userMemberships.tenantId,
-        roleId: userMemberships.roleId,
-        tenantCode: tenants.code,
-        tenantName: tenants.displayName,
-        tenantStatus: tenants.status,
-      })
-      .from(userMemberships)
-      .innerJoin(tenants, eq(userMemberships.tenantId, tenants.id))
-      .where(
-        and(
-          eq(userMemberships.userId, user.id),
-          eq(userMemberships.status, 'ACTIVE')
-        )
-      );
+    // 3-5. Resolve active memberships via app.current_user_id, then switch into selected tenant RLS context
+    const { memberships, selectedMembership, role, permissionCodes } =
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT set_config('app.current_user_id', ${user.id}, true);`);
 
-    if (memberships.length === 0) {
-      throw new UnauthorizedException('User has no active organization memberships');
-    }
+        const activeMemberships = await tx
+          .select({
+            membershipId: userMemberships.id,
+            tenantId: userMemberships.tenantId,
+            roleId: userMemberships.roleId,
+            tenantCode: tenants.code,
+            tenantName: tenants.displayName,
+            tenantStatus: tenants.status,
+          })
+          .from(userMemberships)
+          .innerJoin(tenants, eq(userMemberships.tenantId, tenants.id))
+          .where(
+            and(
+              eq(userMemberships.userId, user.id),
+              eq(userMemberships.status, 'ACTIVE')
+            )
+          );
 
-    // Filter by tenant code if provided, otherwise select primary active membership
-    let selectedMembership = memberships[0]!;
-    if (dto.tenantCode) {
-      const match = memberships.find((m) => m.tenantCode === dto.tenantCode);
-      if (!match) {
-        throw new UnauthorizedException(
-          `User is not a member of tenant code '${dto.tenantCode}'`
-        );
-      }
-      selectedMembership = match;
-    }
+        if (activeMemberships.length === 0) {
+          throw new UnauthorizedException('User has no active organization memberships');
+        }
 
-    if (
-      selectedMembership.tenantStatus !== TenantStatus.ACTIVE &&
-      selectedMembership.tenantStatus !== TenantStatus.TRIAL
-    ) {
-      throw new UnauthorizedException('Target organization is suspended');
-    }
+        let chosen = activeMemberships[0]!;
+        if (dto.tenantCode) {
+          const match = activeMemberships.find((m) => m.tenantCode === dto.tenantCode);
+          if (!match) {
+            throw new UnauthorizedException(
+              `User is not a member of tenant code '${dto.tenantCode}'`
+            );
+          }
+          chosen = match;
+        }
 
-    // 4. Update last login timestamp & reset failed attempt counter
-    await db
-      .update(users)
-      .set({
-        lastLoginAt: new Date(),
-        failedLoginAttempts: 0,
-        lockedUntil: null,
-      })
-      .where(eq(users.id, user.id));
+        if (
+          chosen.tenantStatus !== TenantStatus.ACTIVE &&
+          chosen.tenantStatus !== TenantStatus.TRIAL
+        ) {
+          throw new UnauthorizedException('Target organization is suspended');
+        }
 
-    // 5. Fetch role and permissions for selected membership
-    const [role] = await db
-      .select({ id: roles.id, name: roles.name })
-      .from(roles)
-      .where(eq(roles.id, selectedMembership.roleId))
-      .limit(1);
+        await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${chosen.tenantId}, true);`);
 
-    const userPerms = await db
-      .select({ code: permissions.code })
-      .from(rolePermissions)
-      .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
-      .where(eq(rolePermissions.roleId, selectedMembership.roleId));
+        await tx
+          .update(users)
+          .set({
+            lastLoginAt: new Date(),
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+          })
+          .where(eq(users.id, user.id));
 
-    const permissionCodes = userPerms.map((p) => p.code);
+        const [chosenRole] = await tx
+          .select({ id: roles.id, name: roles.name })
+          .from(roles)
+          .where(eq(roles.id, chosen.roleId))
+          .limit(1);
+
+        const userPerms = await tx
+          .select({ code: permissions.code })
+          .from(rolePermissions)
+          .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
+          .where(eq(rolePermissions.roleId, chosen.roleId));
+
+        return {
+          memberships: activeMemberships,
+          selectedMembership: chosen,
+          role: chosenRole,
+          permissionCodes: userPerms.map((p) => p.code),
+        };
+      });
 
     // 6. Generate Signed JWT
     const token = CryptoUtil.signToken({

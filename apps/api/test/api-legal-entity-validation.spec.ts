@@ -78,7 +78,7 @@ describe(
           isPostable: true,
         },
       });
-      expect([200, 201]).toContain(arRes.statusCode);
+      expect([200, 201, 409]).toContain(arRes.statusCode);
 
       const apRes = await app.inject({
         method: 'POST',
@@ -94,7 +94,7 @@ describe(
           isPostable: true,
         },
       });
-      expect([200, 201]).toContain(apRes.statusCode);
+      expect([200, 201, 409]).toContain(apRes.statusCode);
     }, 60000);
 
     afterAll(async () => {

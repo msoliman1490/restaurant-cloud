@@ -109,13 +109,15 @@ describe('Restaurant Cloud — HTTP E2E Critical User Journeys (Fastify app.inje
     dbService = app.get(DatabaseService);
     const passwordHash = await CryptoUtil.hashPassword(passwordPlain);
 
-    const allPerms = await dbService.db.select({ id: permissions.id }).from(permissions);
-
-    // Seed Tenant A & Tenant B
-    await dbService.db.insert(tenants).values([
-      { id: tenantAId, code: `e2e-a-${suffix}`, displayName: 'E2E Tenant A', status: 'ACTIVE' },
-      { id: tenantBId, code: `e2e-b-${suffix}`, displayName: 'E2E Tenant B', status: 'ACTIVE' },
-    ]);
+    let allPerms = await dbService.db.select({ id: permissions.id }).from(permissions);
+    if (allPerms.length === 0) {
+      const [wildcard] = await dbService.db
+        .insert(permissions)
+        .values({ code: '*', module: 'SYSTEM', description: 'Wildcard admin permission' })
+        .onConflictDoNothing()
+        .returning({ id: permissions.id });
+      allPerms = wildcard ? [wildcard] : await dbService.db.select({ id: permissions.id }).from(permissions);
+    }
 
     const ctxA = {
       tenantId: tenantAId,
@@ -126,6 +128,12 @@ describe('Restaurant Cloud — HTTP E2E Critical User Journeys (Fastify app.inje
     };
 
     await dbService.withTenantContext(ctxA, async (tx) => {
+      await tx.insert(tenants).values({
+        id: tenantAId,
+        code: `e2e-a-${suffix}`,
+        displayName: 'E2E Tenant A',
+        status: 'ACTIVE',
+      });
       await tx.insert(legalEntities).values({
         id: leAId,
         tenantId: tenantAId,
@@ -310,6 +318,12 @@ describe('Restaurant Cloud — HTTP E2E Critical User Journeys (Fastify app.inje
     };
 
     await dbService.withTenantContext(ctxB, async (tx) => {
+      await tx.insert(tenants).values({
+        id: tenantBId,
+        code: `e2e-b-${suffix}`,
+        displayName: 'E2E Tenant B',
+        status: 'ACTIVE',
+      });
       await tx.insert(legalEntities).values({
         id: leBId,
         tenantId: tenantBId,

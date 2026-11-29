@@ -105,44 +105,41 @@ export class TenantContextGuard implements CanActivate {
       }
     }
 
-    // Live Re-validation: Check Database directly to prevent stale JWT abuse
-    const db = this.dbService.db;
-
-    // 1-3. Verify Tenant Status, User Status, and Active Membership in parallel
-    const [[tenant], [user], [membership]] = await Promise.all([
-      db.select().from(tenants).where(eq(tenants.id, tenantId)).limit(1),
-      db.select().from(users).where(eq(users.id, userId)).limit(1),
-      db
-        .select()
-        .from(userMemberships)
-        .where(
-          and(
-            eq(userMemberships.tenantId, tenantId),
-            eq(userMemberships.userId, userId),
-            eq(userMemberships.status, 'ACTIVE')
-          )
-        )
-        .limit(1),
-    ]);
-
-    if (!tenant || (tenant.status !== TenantStatus.ACTIVE && tenant.status !== TenantStatus.TRIAL)) {
-      throw new ForbiddenException(`Tenant is not active. Current status: ${tenant?.status || 'NOT_FOUND'}`);
-    }
-
-    if (!user || user.status !== 'ACTIVE') {
-      throw new ForbiddenException('User account is inactive or suspended');
-    }
-
-    if (!membership) {
-      throw new ForbiddenException('User is not an active member of this tenant');
-    }
-
-    // 4-5. Fetch Active Scopes & Permissions for this Membership inside Tenant RLS Context
-    // (membership_scopes has strict tenant RLS requiring app.current_tenant_id)
-    const [scopes, userPermissions] = await this.dbService.withTenantContext(
+    // Live Re-validation inside Tenant RLS Context (mandatory for non-superuser rc_app_user with FORCE RLS on tenants/user_memberships/membership_scopes)
+    const { scopes, permissionCodes } = await this.dbService.withTenantContext(
       { tenantId, userId, scopes: [] },
-      async (tx) =>
-        Promise.all([
+      async (tx) => {
+        // 1-3. Verify Tenant Status, User Status, and Active Membership in parallel
+        const [[tenant], [user], [membership]] = await Promise.all([
+          tx.select().from(tenants).where(eq(tenants.id, tenantId)).limit(1),
+          tx.select().from(users).where(eq(users.id, userId)).limit(1),
+          tx
+            .select()
+            .from(userMemberships)
+            .where(
+              and(
+                eq(userMemberships.tenantId, tenantId),
+                eq(userMemberships.userId, userId),
+                eq(userMemberships.status, 'ACTIVE')
+              )
+            )
+            .limit(1),
+        ]);
+
+        if (!tenant || (tenant.status !== TenantStatus.ACTIVE && tenant.status !== TenantStatus.TRIAL)) {
+          throw new ForbiddenException(`Tenant is not active. Current status: ${tenant?.status || 'NOT_FOUND'}`);
+        }
+
+        if (!user || user.status !== 'ACTIVE') {
+          throw new ForbiddenException('User account is inactive or suspended');
+        }
+
+        if (!membership) {
+          throw new ForbiddenException('User is not an active member of this tenant');
+        }
+
+        // 4-5. Fetch Active Scopes & Permissions for this Membership
+        const [activeScopes, userPermissions] = await Promise.all([
           tx
             .select()
             .from(membershipScopes)
@@ -152,10 +149,14 @@ export class TenantContextGuard implements CanActivate {
             .from(rolePermissions)
             .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
             .where(eq(rolePermissions.roleId, membership.roleId)),
-        ]),
-    );
+        ]);
 
-    const permissionCodes = userPermissions.map((p) => p.code);
+        return {
+          scopes: activeScopes,
+          permissionCodes: userPermissions.map((p) => p.code),
+        };
+      },
+    );
 
     const tenantContext: TenantContext = {
       tenantId,

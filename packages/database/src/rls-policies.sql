@@ -98,13 +98,26 @@ ALTER TABLE audit_logs FORCE ROW LEVEL SECURITY;
 
 -- 5. Define Permissive Policies with BOTH USING (read/delete) and WITH CHECK (insert/update)
 
--- Tenants Policy (Isolation by id)
+-- Tenants Policy (Isolation by id + least-privilege SELECT for user's own active memberships during login)
 DROP POLICY IF EXISTS tenant_isolation_tenants ON tenants;
 CREATE POLICY tenant_isolation_tenants ON tenants
   FOR ALL
   TO rc_app_user
   USING (id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
   WITH CHECK (id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+DROP POLICY IF EXISTS auth_member_tenants_select ON tenants;
+CREATE POLICY auth_member_tenants_select ON tenants
+  FOR SELECT
+  TO rc_app_user
+  USING (
+    EXISTS (
+      SELECT 1 FROM user_memberships um
+      WHERE um.tenant_id = tenants.id
+        AND um.user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
+        AND um.status = 'ACTIVE'
+    )
+  );
 
 -- Groups Policy
 DROP POLICY IF EXISTS tenant_isolation_groups ON groups;
@@ -146,13 +159,19 @@ CREATE POLICY tenant_isolation_devices ON devices
   USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
   WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
 
--- User Memberships Policy
+-- User Memberships Policy (Tenant isolation + least-privilege self-SELECT during login)
 DROP POLICY IF EXISTS tenant_isolation_user_memberships ON user_memberships;
 CREATE POLICY tenant_isolation_user_memberships ON user_memberships
   FOR ALL
   TO rc_app_user
   USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
   WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+DROP POLICY IF EXISTS auth_self_memberships_select ON user_memberships;
+CREATE POLICY auth_self_memberships_select ON user_memberships
+  FOR SELECT
+  TO rc_app_user
+  USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
 
 -- Sales Orders Policy
 DROP POLICY IF EXISTS tenant_isolation_sales_orders ON sales_orders;

@@ -261,10 +261,19 @@ describe('Restaurant Cloud — Phase 3.1: Security, Financial RLS & Branch Scopi
       description: 'وسيط الخزائن الرئيسي',
     });
 
+    const roundingExpAcc = await accountingService.createAccount(adminContextA, {
+      legalEntityId: legalEntityAId,
+      accountCode: '519900',
+      name: 'فروقات الجرد والتقريب',
+      accountType: AccountType.EXPENSE,
+      normalBalance: NormalBalance.DEBIT,
+      isPostable: true,
+    });
+
     await accountingService.setAccountMapping(adminContextA, {
       legalEntityId: legalEntityAId,
       mappingKey: 'ROUNDING_DIFFERENCE',
-      accountId: coaCashA1Id,
+      accountId: roundingExpAcc.id,
       description: 'فروقات الجرد والتقريب',
     });
 

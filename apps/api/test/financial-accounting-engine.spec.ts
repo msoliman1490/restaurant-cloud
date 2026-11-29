@@ -365,14 +365,14 @@ describe('Restaurant Cloud — Advanced Financial Management & Accounting Engine
     expect(reversal.id).toBeDefined();
     expect(reversal.journalType).toBe(JournalType.REVERSAL);
 
-    // Trying to reverse the same entry again must fail
+    // Trying to reverse the same entry again must fail (409 Conflict)
     await expect(
       accountingService.reverseJournalEntry(tenantContext, {
         journalEntryId: jv.id,
         reversalReason: 'محاولة عكس ثانية',
         newJournalNumber: 'JV-REV-002',
       })
-    ).rejects.toThrow(BadRequestException);
+    ).rejects.toThrow(ConflictException);
   });
 
   // ==================================================================

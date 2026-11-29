@@ -25,7 +25,7 @@ import {
 import { eq, and } from 'drizzle-orm';
 import * as path from 'path';
 import * as fs from 'fs';
-import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
+import { ensureTestAccount } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Business Partners & AR/AP Subledgers Architecture Spec', { timeout: 90000 }, () => {
   let dbService: DatabaseService;
@@ -113,8 +113,7 @@ describe('Restaurant Cloud — Business Partners & AR/AP Subledgers Architecture
       roles: ['TENANT_OWNER'],
     };
 
-    // 2. Setup Chart of Accounts (clear Phase 4B auto-provisioned COA for custom subledger fixture)
-    await resetTestEntityCoa(dbService, tenantContext, legalEntityId);
+    // 2. Setup Chart of Accounts (reuse Phase 4B auto-provisioned accounts & mappings where present)
     const standardAccounts = [
       { code: '111101', name: 'بنك الراجحي - الحساب التشغيلي', type: 'ASSET', normal: 'DEBIT' },
       { code: '112000', name: 'مخزون المواد الغذائية والمستودعات', type: 'ASSET', normal: 'DEBIT' },
@@ -132,7 +131,7 @@ describe('Restaurant Cloud — Business Partners & AR/AP Subledgers Architecture
     ];
 
     for (const acc of standardAccounts) {
-      const created = await accountingService.createAccount(tenantContext, {
+      const created = await ensureTestAccount(accountingService, dbService, tenantContext, {
         legalEntityId,
         accountCode: acc.code,
         name: acc.name,

@@ -4,6 +4,7 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { DatabaseService } from '../../database/database.service';
@@ -84,13 +85,19 @@ import { DocumentNumberingService } from '../../common/operations/document-numbe
 
 @Injectable()
 export class AccountingService {
+  private readonly opsFramework: OperationsFrameworkService;
+  private readonly documentNumbering: DocumentNumberingService;
+
   constructor(
     private readonly dbService: DatabaseService,
     private readonly auditService: AuditService,
     private readonly postingEngine: PostingEngineService,
-    private readonly opsFramework: OperationsFrameworkService,
-    private readonly documentNumbering: DocumentNumberingService
-  ) {}
+    @Optional() opsFramework?: OperationsFrameworkService,
+    @Optional() documentNumbering?: DocumentNumberingService
+  ) {
+    this.opsFramework = opsFramework ?? new OperationsFrameworkService(dbService, auditService);
+    this.documentNumbering = documentNumbering ?? new DocumentNumberingService(dbService, auditService);
+  }
 
   // ==================================================================
   // 1. Chart of Accounts (دليل الحسابات الشجري)

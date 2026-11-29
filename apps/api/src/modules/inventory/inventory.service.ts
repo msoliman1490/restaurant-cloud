@@ -3,6 +3,7 @@ import {
   ConflictException,
   NotFoundException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
@@ -74,13 +75,17 @@ import { eq, and, sql, desc, asc, inArray } from 'drizzle-orm';
 
 @Injectable()
 export class InventoryService {
+  private readonly documentNumbering: DocumentNumberingService;
+
   constructor(
     private readonly dbService: DatabaseService,
     private readonly auditService: AuditService,
     private readonly postingEngine: PostingEngineService,
     private readonly opsFramework: OperationsFrameworkService,
-    private readonly documentNumbering: DocumentNumberingService
-  ) {}
+    @Optional() documentNumbering?: DocumentNumberingService
+  ) {
+    this.documentNumbering = documentNumbering ?? new DocumentNumberingService(dbService, auditService);
+  }
 
   // ==================================================================
   // 1. Stock Balances
@@ -4321,7 +4326,7 @@ export class InventoryService {
           batchNumber: dto.batchNumber || null,
           sourceType: dto.sourceType || 'MANUAL_ISSUE',
           sourceId: dto.sourceId || sql`gen_random_uuid()`,
-          sourceDocumentNumber: allocatedDeliveryNumber || dto.sourceDocumentNumber || null,
+          sourceDocumentNumber: dto.sourceDocumentNumber || allocatedDeliveryNumber || null,
           performedBy: context.userId || null,
           notes: dto.notes || null,
           status: 'COMPLETED',

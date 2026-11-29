@@ -65,6 +65,9 @@ describe('Restaurant Cloud — Phase 3.2 Continuation: Financial Resources & Gra
     handler: Function,
     action: () => Promise<T>
   ): Promise<T> {
+    if (context.userScopes === undefined) {
+      context.userScopes = [{ id: 'scope-global', membershipId: 'mem-global', scopeType: 'GLOBAL' }];
+    }
     const mockContext = createMockExecutionContext(context, handler);
     const canActivate = permissionsGuard.canActivate(mockContext);
     if (!canActivate) {
@@ -281,6 +284,7 @@ describe('Restaurant Cloud — Phase 3.2 Continuation: Financial Resources & Gra
         userId: '00000000-0000-0000-0000-000000000002',
         email: 'viewer@test.com',
         scopes: ['accounting.bank.view'],
+        userScopes: [{ id: 'scope-global', membershipId: 'mem-global', scopeType: 'GLOBAL' }],
       };
 
       const listRes = await verifyGuardAndRun(viewCtx, accountingController.listBankAccounts, () =>

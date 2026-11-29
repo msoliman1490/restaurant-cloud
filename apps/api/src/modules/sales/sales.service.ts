@@ -4,6 +4,7 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
@@ -76,6 +77,8 @@ function resolvePagination(
 
 @Injectable()
 export class SalesService {
+  private readonly documentNumbering: DocumentNumberingService;
+
   constructor(
     private readonly dbService: DatabaseService,
     private readonly auditService: AuditService,
@@ -83,8 +86,10 @@ export class SalesService {
     private readonly accountingService: AccountingService,
     private readonly postingEngine: PostingEngineService,
     private readonly opsFramework: OperationsFrameworkService,
-    private readonly documentNumbering: DocumentNumberingService
-  ) {}
+    @Optional() documentNumbering?: DocumentNumberingService
+  ) {
+    this.documentNumbering = documentNumbering ?? new DocumentNumberingService(dbService, auditService);
+  }
 
   getTenderMappingKey(paymentMethod: string): DefaultAccountMappingKey {
     const norm = (paymentMethod || '').toUpperCase().trim();

@@ -60,6 +60,7 @@ describe('Restaurant Cloud — Settings, Industry Packs, Integrations, WhatsApp 
       legalEntityId: leAId,
       branchId: branchAId,
       permissions: ['*'],
+      userScopes: [{ scopeType: 'TENANT', scopeId: tenantAId }] as any,
     };
     ctxB = {
       tenantId: tenantBId,
@@ -67,6 +68,7 @@ describe('Restaurant Cloud — Settings, Industry Packs, Integrations, WhatsApp 
       legalEntityId: leBId,
       branchId: branchBId,
       permissions: ['*'],
+      userScopes: [{ scopeType: 'TENANT', scopeId: tenantBId }] as any,
     };
 
     const suffix = Date.now();

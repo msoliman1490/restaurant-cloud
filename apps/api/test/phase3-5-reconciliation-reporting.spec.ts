@@ -973,6 +973,7 @@ describe(
 
       let discVaultId = '';
       let discCardAccId = '';
+      await resetTestEntityCoa(dbService, ctxDisc, td.legalEntity.id);
       await dbService.withTenantContext(ctxDisc, async (tx) => {
         const [vAcc] = await tx
           .insert(chartOfAccounts)

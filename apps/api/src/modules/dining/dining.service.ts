@@ -3,6 +3,7 @@ import {
   ConflictException,
   NotFoundException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
@@ -78,13 +79,17 @@ export interface CheckoutTableOrderInput {
 
 @Injectable()
 export class DiningService {
+  private readonly documentNumbering: DocumentNumberingService;
+
   constructor(
     private readonly dbService: DatabaseService,
     private readonly auditService: AuditService,
     private readonly salesService: SalesService,
     private readonly opsFramework: OperationsFrameworkService,
-    private readonly documentNumbering: DocumentNumberingService,
-  ) {}
+    @Optional() documentNumbering?: DocumentNumberingService,
+  ) {
+    this.documentNumbering = documentNumbering ?? new DocumentNumberingService(dbService, auditService);
+  }
 
   // ==================================================================
   // 1. Dining Tables Management

@@ -255,8 +255,8 @@ describe('Restaurant Cloud — Advanced Inventory & Warehouse Management (Phase 
     expect(parseFloat(issueResult.balance.onHandQty)).toBe(110);
     expect(parseFloat(issueResult.balance.wacCost)).toBe(25);
 
-    // Verify Movement Ledger
-    expect(issueResult.movement.movementNumber).toMatch(/^MOV-ISS-/);
+    // Verify Movement Ledger (Priority 2 DocumentNumberingService allocates DLV-YYYY-NNNNNN)
+    expect(issueResult.movement.movementNumber).toMatch(/^(MOV-ISS-|DLV-\d{4}-)/);
     expect(issueResult.movement.direction).toBe(MovementDirection.OUT);
     expect(parseFloat(issueResult.movement.unitCost)).toBe(25);
     expect(parseFloat(issueResult.movement.totalCost)).toBe(1000); // 40 * 25 = 1000
@@ -293,6 +293,7 @@ describe('Restaurant Cloud — Advanced Inventory & Warehouse Management (Phase 
   it('Scenario 6: Warehouse operational flags (allowReceiving, allowIssuing) are strictly enforced', async () => {
     // Warehouse with receiving disabled
     const noRcvWh = await inventoryService.createWarehouse(tenantContext, {
+      legalEntityId,
       code: `WH-NORCV-${Date.now().toString(36).slice(-4)}`,
       name: 'مستودع غير مسموح بالاستلام',
       allowReceiving: false,
@@ -311,6 +312,7 @@ describe('Restaurant Cloud — Advanced Inventory & Warehouse Management (Phase 
 
     // Warehouse with issuing disabled
     const noIssWh = await inventoryService.createWarehouse(tenantContext, {
+      legalEntityId,
       code: `WH-NOISS-${Date.now().toString(36).slice(-4)}`,
       name: 'مستودع غير مسموح بالصرف',
       allowReceiving: true,

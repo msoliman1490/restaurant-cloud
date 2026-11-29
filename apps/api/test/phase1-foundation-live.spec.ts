@@ -239,6 +239,23 @@ describe('Restaurant Cloud — Phase 1: Core Foundation Live Staging Verificatio
 
   describe('5. Users, Roles & Membership Scoping', () => {
     it('should list available roles including system roles', async () => {
+      // Ensure standard system roles exist in fresh CI DB where global seed.ts was not pre-run
+      const existingRoles = await authService.listRoles(tenantContext);
+      const existingCodes = new Set(existingRoles.map((r) => r.code));
+      for (const sysRole of [
+        { code: 'COMPANY_ADMIN', name: 'مدير الشركة' },
+        { code: 'BRANCH_MANAGER', name: 'مدير الفرع' },
+        { code: 'EMPLOYEE', name: 'موظف' },
+      ]) {
+        if (!existingCodes.has(sysRole.code)) {
+          await authService.createRole(tenantContext, {
+            code: sysRole.code,
+            name: sysRole.name,
+            permissionIds: [],
+          });
+        }
+      }
+
       const roles = await authService.listRoles(tenantContext);
       expect(roles.length).toBeGreaterThanOrEqual(4);
       const roleCodes = roles.map((r) => r.code);

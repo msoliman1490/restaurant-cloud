@@ -3,6 +3,7 @@ import {
   ConflictException,
   NotFoundException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
@@ -54,13 +55,17 @@ import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 
 @Injectable()
 export class PurchasingService {
+  private readonly documentNumbering: DocumentNumberingService;
+
   constructor(
     private readonly dbService: DatabaseService,
     private readonly auditService: AuditService,
     private readonly inventoryService: InventoryService,
     private readonly postingEngineService: PostingEngineService,
-    private readonly documentNumbering: DocumentNumberingService
-  ) {}
+    @Optional() documentNumbering?: DocumentNumberingService
+  ) {
+    this.documentNumbering = documentNumbering ?? new DocumentNumberingService(dbService, auditService);
+  }
 
   // ==================================================================
   // 1. Purchase Requests

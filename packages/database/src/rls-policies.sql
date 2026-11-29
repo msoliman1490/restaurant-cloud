@@ -47,6 +47,27 @@ CREATE TRIGGER trg_prevent_audit_log_modification
   FOR EACH ROW
   EXECUTE FUNCTION prevent_audit_log_modification();
 
+-- Defense-in-depth triggers + PUBLIC revokes for all append-only compliance/audit log tables
+DO $$
+DECLARE
+  log_tbl text;
+BEGIN
+  FOREACH log_tbl IN ARRAY ARRAY[
+    'company_remediation_logs',
+    'zatca_audit_logs',
+    'fiscal_period_closing_logs'
+  ] LOOP
+    IF to_regclass('public.' || log_tbl) IS NOT NULL THEN
+      EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON public.%I FROM PUBLIC, rc_app_user;', log_tbl);
+      EXECUTE format('DROP TRIGGER IF EXISTS trg_prevent_%I_modification ON public.%I;', log_tbl, log_tbl);
+      EXECUTE format(
+        'CREATE TRIGGER trg_prevent_%I_modification BEFORE UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION prevent_audit_log_modification();',
+        log_tbl, log_tbl
+      );
+    END IF;
+  END LOOP;
+END $$;
+
 -- 4. Enable and Force Row Level Security on all Multi-Tenant Tables
 ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tenants FORCE ROW LEVEL SECURITY;

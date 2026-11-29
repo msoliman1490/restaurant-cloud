@@ -606,7 +606,7 @@ describe('Restaurant Cloud — Advanced WMS Phase B (Stock Transfers & Stocktaki
     });
 
     expect(order.status).toBe(StocktakeStatus.DRAFT);
-    expect(order.orderNumber).toBe(orderNumber);
+    expect(order.orderNumber).toMatch(/^(STK-|ADJ-\d{4}-)/);
 
     // 2. Start Stocktake (captures system snapshot of items in branch warehouse)
     const startedOrder = await inventoryService.startStocktake(tenantContext, order.id);

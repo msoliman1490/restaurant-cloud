@@ -526,32 +526,31 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
       await tx.delete(arInvoices).where(eq(arInvoices.id, draftArId));
     });
 
-    // 1D. Inject an unbalanced journal entry directly in Staging DB -> pre-check MUST block (UNBALANCED_JOURNALS)
-    let badJeId = '';
+    // 1D. Inject an unbalanced journal entry directly on isolated Entity B -> pre-check MUST block (UNBALANCED_JOURNALS)
+    // Using Entity B keeps Entity A clean without violating Phase 5.3's strict DB immutability trigger on POSTED journal_lines.
     await withTenantContext({ tenantId, userId: adminUserId, scopes: ['*'] } as any, async (tx) => {
       const [badJe] = await tx
         .insert(journalEntries)
         .values({
           tenantId,
-          legalEntityId: entityAId,
+          legalEntityId: entityBId,
           journalNumber: `BAD-UNBAL-${uniqueSuffix}`,
           journalType: 'GENERAL',
           sourceType: 'MANUAL',
-          sourceId: fy2026AId,
+          sourceId: fy2026BId,
           status: 'POSTED',
           debitTotal: '100.0000',
           creditTotal: '50.0000',
           entryDate: new Date('2026-05-01T00:00:00Z'),
         })
         .returning();
-      badJeId = badJe!.id;
       await tx.insert(journalLines).values([
-        { journalEntryId: badJeId, accountId: cashAccId, debit: '100.0000', credit: '0.0000' },
-        { journalEntryId: badJeId, accountId: salesAccId, debit: '0.0000', credit: '50.0000' },
+        { journalEntryId: badJe!.id, accountId: cashAccId, debit: '100.0000', credit: '0.0000' },
+        { journalEntryId: badJe!.id, accountId: salesAccId, debit: '0.0000', credit: '50.0000' },
       ]);
     });
 
-    const preUnbal = await apiCall(`/accounting/fiscal-years/${fy2026AId}/pre-check`, {
+    const preUnbal = await apiCall(`/accounting/fiscal-years/${fy2026BId}/pre-check`, {
       method: 'POST',
       token: adminToken,
     });
@@ -559,12 +558,6 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
     expect(preUnbal.body.data.canClose).toBe(false);
     const unbalCheck = preUnbal.body.data.checks.find((c: any) => c.code === 'UNBALANCED_JOURNALS');
     expect(unbalCheck.severity).toBe('BLOCKER');
-
-    // Remove injected unbalanced JE
-    await withTenantContext({ tenantId, userId: adminUserId, scopes: ['*'] } as any, async (tx) => {
-      await tx.delete(journalLines).where(eq(journalLines.journalEntryId, badJeId));
-      await tx.delete(journalEntries).where(eq(journalEntries.id, badJeId));
-    });
 
     // 1E. Failure Injection & Rollback: invalid non-equity retainedEarningsAccountId (Cash account) -> must reject & rollback
     const failInjectRes = await apiCall(`/accounting/fiscal-years/${fy2026AId}/close`, {

@@ -733,6 +733,28 @@ CREATE POLICY tenant_isolation_fiscal_period_closing_logs ON fiscal_period_closi
   USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
   WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
 
+-- 14. Verified Platform Super Admin Read-Only Policies (FOR SELECT ONLY, DB-verified is_platform_admin = true, fail-closed)
+DO $$
+DECLARE
+  pa_tbl text;
+BEGIN
+  FOREACH pa_tbl IN ARRAY ARRAY['tenants', 'tenant_subscriptions', 'saas_invoices'] LOOP
+    IF to_regclass('public.' || pa_tbl) IS NOT NULL THEN
+      EXECUTE format('DROP POLICY IF EXISTS platform_admin_select_%I ON public.%I;', pa_tbl, pa_tbl);
+      EXECUTE format(
+        'CREATE POLICY platform_admin_select_%I ON public.%I FOR SELECT TO rc_app_user USING (
+           EXISTS (
+             SELECT 1 FROM public.users u
+             WHERE u.id = NULLIF(current_setting(''app.platform_admin_user_id'', true), '''')::uuid
+               AND u.is_platform_admin = true
+           )
+         );',
+        pa_tbl, pa_tbl
+      );
+    END IF;
+  END LOOP;
+END $$;
+
 
 
 

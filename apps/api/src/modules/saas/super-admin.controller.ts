@@ -58,14 +58,14 @@ export class SuperAdminController {
   constructor(private readonly saasService: SaasService) {}
 
   @Get('overview')
-  async getOverview() {
-    const data = await this.saasService.getSuperAdminOverview();
+  async getOverview(@CurrentContext() context: TenantContext) {
+    const data = await this.saasService.getSuperAdminOverview(context.userId);
     return { success: true, data };
   }
 
   @Get('tenants')
-  async listTenants() {
-    const data = await this.saasService.listAllTenants();
+  async listTenants(@CurrentContext() context: TenantContext) {
+    const data = await this.saasService.listAllTenants(context.userId);
     return { success: true, data };
   }
 

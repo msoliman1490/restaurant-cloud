@@ -668,64 +668,78 @@ export class SaasService {
   // Centralized Super Admin Portal (PlatformAdminGuard)
   // ====================================================================
 
-  async getSuperAdminOverview() {
+  async getSuperAdminOverview(actorUserId?: string) {
     const db = this.dbService.db;
-    const allTenants = await db
-      .select({
-        id: tenants.id,
-        status: tenants.status,
-        subStatus: tenantSubscriptions.status,
-      })
-      .from(tenants)
-      .leftJoin(tenantSubscriptions, eq(tenants.id, tenantSubscriptions.tenantId));
+    return await db.transaction(async (tx) => {
+      if (actorUserId) {
+        await tx.execute(
+          sql`SELECT set_config('app.platform_admin_user_id', ${actorUserId}, true);`
+        );
+      }
+      const allTenants = await tx
+        .select({
+          id: tenants.id,
+          status: tenants.status,
+          subStatus: tenantSubscriptions.status,
+        })
+        .from(tenants)
+        .leftJoin(tenantSubscriptions, eq(tenants.id, tenantSubscriptions.tenantId));
 
-    const [paidRevenueRow] = await db
-      .select({
-        totalSar: sql<string>`coalesce(sum(${saasInvoices.totalSar}), 0)::text`,
-        invoiceCount: sql<number>`count(*)::int`,
-      })
-      .from(saasInvoices)
-      .where(eq(saasInvoices.status, 'PAID'));
+      const [paidRevenueRow] = await tx
+        .select({
+          totalSar: sql<string>`coalesce(sum(${saasInvoices.totalSar}), 0)::text`,
+          invoiceCount: sql<number>`count(*)::int`,
+        })
+        .from(saasInvoices)
+        .where(eq(saasInvoices.status, 'PAID'));
 
-    const plans = await db.select().from(subscriptionPlans);
+      const plans = await tx.select().from(subscriptionPlans);
 
-    const bySubStatus: Record<string, number> = {};
-    for (const row of allTenants) {
-      const key = row.subStatus || 'UNASSIGNED';
-      bySubStatus[key] = (bySubStatus[key] ?? 0) + 1;
-    }
+      const bySubStatus: Record<string, number> = {};
+      for (const row of allTenants) {
+        const key = row.subStatus || 'UNASSIGNED';
+        bySubStatus[key] = (bySubStatus[key] ?? 0) + 1;
+      }
 
-    return {
-      totalTenants: allTenants.length,
-      subscriptionsByStatus: bySubStatus,
-      totalPaidRevenueSar: Number(paidRevenueRow?.totalSar ?? 0),
-      paidInvoiceCount: paidRevenueRow?.invoiceCount ?? 0,
-      activePlanCount: plans.filter((p) => p.isActive).length,
-    };
+      return {
+        totalTenants: allTenants.length,
+        subscriptionsByStatus: bySubStatus,
+        totalPaidRevenueSar: Number(paidRevenueRow?.totalSar ?? 0),
+        paidInvoiceCount: paidRevenueRow?.invoiceCount ?? 0,
+        activePlanCount: plans.filter((p) => p.isActive).length,
+      };
+    });
   }
 
-  async listAllTenants() {
+  async listAllTenants(actorUserId?: string) {
     const db = this.dbService.db;
-    return db
-      .select({
-        id: tenants.id,
-        code: tenants.code,
-        displayName: tenants.displayName,
-        status: tenants.status,
-        createdAt: tenants.createdAt,
-        planCode: tenantSubscriptions.planCode,
-        subscriptionStatus: tenantSubscriptions.status,
-        billingCycle: tenantSubscriptions.billingCycle,
-        maxBranches: tenantSubscriptions.maxBranches,
-        maxDevices: tenantSubscriptions.maxDevices,
-        maxUsers: tenantSubscriptions.maxUsers,
-        trialEndsAt: tenantSubscriptions.trialEndsAt,
-        currentPeriodEnd: tenantSubscriptions.currentPeriodEnd,
-        lastPaymentStatus: tenantSubscriptions.lastPaymentStatus,
-      })
-      .from(tenants)
-      .leftJoin(tenantSubscriptions, eq(tenants.id, tenantSubscriptions.tenantId))
-      .orderBy(desc(tenants.createdAt));
+    return await db.transaction(async (tx) => {
+      if (actorUserId) {
+        await tx.execute(
+          sql`SELECT set_config('app.platform_admin_user_id', ${actorUserId}, true);`
+        );
+      }
+      return tx
+        .select({
+          id: tenants.id,
+          code: tenants.code,
+          displayName: tenants.displayName,
+          status: tenants.status,
+          createdAt: tenants.createdAt,
+          planCode: tenantSubscriptions.planCode,
+          subscriptionStatus: tenantSubscriptions.status,
+          billingCycle: tenantSubscriptions.billingCycle,
+          maxBranches: tenantSubscriptions.maxBranches,
+          maxDevices: tenantSubscriptions.maxDevices,
+          maxUsers: tenantSubscriptions.maxUsers,
+          trialEndsAt: tenantSubscriptions.trialEndsAt,
+          currentPeriodEnd: tenantSubscriptions.currentPeriodEnd,
+          lastPaymentStatus: tenantSubscriptions.lastPaymentStatus,
+        })
+        .from(tenants)
+        .leftJoin(tenantSubscriptions, eq(tenants.id, tenantSubscriptions.tenantId))
+        .orderBy(desc(tenants.createdAt));
+    });
   }
 
   async updateTenantSubscriptionByAdmin(

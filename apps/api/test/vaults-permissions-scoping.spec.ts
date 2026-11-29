@@ -64,6 +64,9 @@ describe('Restaurant Cloud — Cash Vaults 9 Independent Granular Permissions & 
     handler: Function,
     action: () => Promise<T>
   ): Promise<T> {
+    if (tenantContext.userScopes === undefined) {
+      tenantContext.userScopes = [{ id: 'scope-global', membershipId: 'mem-global', scopeType: 'GLOBAL' }];
+    }
     const mockContext = createMockExecutionContext(tenantContext, handler);
     const canActivate = permissionsGuard.canActivate(mockContext);
     if (!canActivate) {

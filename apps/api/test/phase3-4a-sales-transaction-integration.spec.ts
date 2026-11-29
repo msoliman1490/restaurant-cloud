@@ -1192,7 +1192,7 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
         ],
       });
 
-      // Same idempotency key with different orderNumber
+      // Same idempotency key with different order payload (different quantity & total)
       await expect(
         salesService.createSalesOrder(sysCtx, {
           legalEntityId: legalEntity1Id,
@@ -1206,7 +1206,7 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
             {
               itemId: burgerItemId,
               uomId: uomPcsId,
-              quantity: '1.0000',
+              quantity: '2.0000',
               unitPrice: '20.0000',
               discountAmount: '0.0000',
             },

@@ -561,9 +561,10 @@ describe('Restaurant Cloud — Accounting Module UX & Functional Upgrade Spec', 
     expect(rev).toBeDefined();
     expect(rev.status).toBe('POSTED');
 
-    // Original entry is now REVERSED
+    // Original posted entry remains immutable (status POSTED) while reversal entry links via reversalOfId
     const orig = await accountingService.getJournalEntryById(tenantContext, jv.id);
-    expect(orig.status).toBe('REVERSED');
+    expect(orig.status).toBe('POSTED');
+    expect(rev.reversalOfId).toBe(jv.id);
 
     // Second reversal attempt is strictly rejected
     await expect(

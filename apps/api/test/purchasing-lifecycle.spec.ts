@@ -705,14 +705,15 @@ describe('Restaurant Cloud — Purchasing Full Lifecycle (Staging DB)', { timeou
       expect(parseFloat(invRow?.paidAmount || '0')).toBeCloseTo(0, 2);
 
       // Historical payment JV remains untouched (POSTED, 75.0000), and new reversal JV exists
+      const actualPmtNum = pmt.paymentNumber || pmtNum;
       const [origJv] = await tx
         .select()
         .from(journalEntries)
-        .where(and(eq(journalEntries.legalEntityId, leA1Id), eq(journalEntries.journalNumber, `JV-PMT-${pmtNum}`)));
+        .where(and(eq(journalEntries.legalEntityId, leA1Id), eq(journalEntries.journalNumber, `JV-PMT-${actualPmtNum}`)));
       const [revJv] = await tx
         .select()
         .from(journalEntries)
-        .where(and(eq(journalEntries.legalEntityId, leA1Id), eq(journalEntries.journalNumber, `JV-REV-PMT-${pmtNum}`)));
+        .where(and(eq(journalEntries.legalEntityId, leA1Id), eq(journalEntries.journalNumber, `JV-REV-PMT-${actualPmtNum}`)));
       expect(origJv?.status).toBe('POSTED');
       expect(parseFloat(origJv?.debitTotal || '0')).toBeCloseTo(75, 2);
       expect(revJv?.status).toBe('POSTED');

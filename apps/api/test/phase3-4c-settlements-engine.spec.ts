@@ -865,9 +865,8 @@ describe(
     });
 
     it('13. Should handle WITHHELD_AMOUNT by posting to AGGREGATOR_SUSPENSE', async () => {
-      const ordNum = `ORD-HOLD-${Date.now()}`;
-      await createPaidOrder({
-        orderNumber: ordNum,
+      const ord = await createPaidOrder({
+        orderNumber: `ORD-HOLD-${Date.now()}`,
         method: PaymentMethod.CARD,
         providerCode: 'HUNGERSTATION',
         channel: OrderChannel.AGGREGATOR,
@@ -884,7 +883,7 @@ describe(
         isVatRecoverable: false,
         rows: [
           {
-            orderNumber: ordNum,
+            orderNumber: ord.orderNumber,
             grossAmount: '115.0000',
             discountRestaurant: '0.0000',
             discountPlatform: '0.0000',
@@ -915,9 +914,8 @@ describe(
     });
 
     it('14 & 15. Should settle full Delivery Aggregator batch (gross orders, restaurant/platform discounts, commission, VAT Input, net receivable)', async () => {
-      const ordNum = `ORD-JAHEZ-${Date.now()}`;
-      await createPaidOrder({
-        orderNumber: ordNum,
+      const ord = await createPaidOrder({
+        orderNumber: `ORD-JAHEZ-${Date.now()}`,
         method: PaymentMethod.CARD,
         providerCode: 'JAHEZ',
         channel: OrderChannel.AGGREGATOR,
@@ -937,7 +935,7 @@ describe(
         isVatRecoverable: true,
         rows: [
           {
-            orderNumber: ordNum,
+            orderNumber: ord.orderNumber,
             grossAmount: '1150.0000',
             discountRestaurant: '50.0000',
             discountPlatform: '30.0000',

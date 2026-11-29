@@ -177,6 +177,7 @@ describe(
         vatNumber: '310666666600003',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        initializeFiscalYear: false,
       });
       legalEntity2Id = le2.id;
 

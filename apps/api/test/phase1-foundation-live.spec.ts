@@ -243,6 +243,7 @@ describe('Restaurant Cloud — Phase 1: Core Foundation Live Staging Verificatio
       const existingRoles = await authService.listRoles(tenantContext);
       const existingCodes = new Set(existingRoles.map((r) => r.code));
       for (const sysRole of [
+        { code: 'SUPER_ADMIN', name: 'مدير النظام' },
         { code: 'COMPANY_ADMIN', name: 'مدير الشركة' },
         { code: 'BRANCH_MANAGER', name: 'مدير الفرع' },
         { code: 'EMPLOYEE', name: 'موظف' },

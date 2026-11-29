@@ -104,10 +104,12 @@ describe('Restaurant Cloud — HR & Employees Module (Non-Payroll)', { timeout: 
 
     const db = dbService.db;
     const suffix = Date.now();
-    await db.insert(tenants).values([
-      { id: tenantAId, code: `hr-a-${suffix}`, displayName: 'HR Tenant A', status: 'ACTIVE' },
-      { id: tenantBId, code: `hr-b-${suffix}`, displayName: 'HR Tenant B', status: 'ACTIVE' },
-    ]);
+    await dbService.withTenantContext(ctxA, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantAId, code: `hr-a-${suffix}`, displayName: 'HR Tenant A', status: 'ACTIVE' });
+    });
+    await dbService.withTenantContext(ctxB, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantBId, code: `hr-b-${suffix}`, displayName: 'HR Tenant B', status: 'ACTIVE' });
+    });
     await dbService.withTenantContext(ctxA, async (tx) => {
       await tx.insert(legalEntities).values([
         {

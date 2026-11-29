@@ -132,13 +132,15 @@ describe('Restaurant Cloud — Phase 3.2 Continuation: Financial Resources & Gra
       scopes: ['*'],
     };
 
-    // 2. Create Second Legal Entity
+    // 2. Create Second Legal Entity (without default branch so test creates branch 2 explicitly)
     const entity2 = await tenantService.createLegalEntity(sysCtx, {
       legalName: 'الشركة الشقيقة للتجزئة ذ.م.م',
       commercialName: 'Sister Retail LLC',
       vatNumber: '310999999900003',
       functionalCurrency: 'SAR',
       timezone: 'Asia/Riyadh',
+      createDefaultBranch: false,
+      createDefaultWarehouse: false,
     });
     legalEntity2Id = entity2.id;
 

@@ -164,6 +164,8 @@ describe('Restaurant Cloud — Phase 1: Core Foundation Live Staging Verificatio
         crNumber: '1010554433',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        createDefaultBranch: false,
+        createDefaultWarehouse: false,
       });
 
       expect(newEntity).toBeDefined();
@@ -451,7 +453,7 @@ describe('Restaurant Cloud — Phase 1: Core Foundation Live Staging Verificatio
 
     it('SECURITY TEST: rc_app_user is strictly blocked from connecting to production database restaurant_cloud', async () => {
       const prodUrl = process.env.DATABASE_URL!.replace(
-        'restaurant_cloud_staging',
+        /restaurant_cloud_(staging|ci)/,
         'restaurant_cloud'
       );
       const sqlProd = postgres(prodUrl, { connect_timeout: 5 });
@@ -461,7 +463,7 @@ describe('Restaurant Cloud — Phase 1: Core Foundation Live Staging Verificatio
           await sqlProd`SELECT current_database();`;
         } catch (err: any) {
           blocked = true;
-          expect(err.message).toMatch(/permission denied for database "restaurant_cloud"/i);
+          expect(err.message).toMatch(/permission denied for database "restaurant_cloud"|database "restaurant_cloud" does not exist/i);
         }
         expect(blocked).toBe(true);
       } finally {

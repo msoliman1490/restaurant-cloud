@@ -532,7 +532,11 @@ describe('Restaurant Cloud — Global CRUD, Product Media & Permissions Framewor
         .returning();
     });
 
-    // 2. Grant permission item.change_price
+    // 2. Ensure & grant permission item.change_price (safe on fresh empty CI DB)
+    await dbService.db
+      .insert(permissions)
+      .values({ code: 'item.change_price', resource: 'item', action: 'change_price', description: 'Change item price' })
+      .onConflictDoNothing();
     const [pricePerm] = await dbService.withTenantContext(tenantAContext, async (tx) => {
       return await tx
         .select()

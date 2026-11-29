@@ -46,6 +46,7 @@ import {
   auditLogs,
 } from '@restaurant-cloud/database';
 import { eq, and, sql } from 'drizzle-orm';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 describe(
   'Restaurant Cloud — Phase 3.5: Financial Reconciliation & Reporting Engine',
@@ -144,6 +145,7 @@ describe(
           vatNumber: '310999999900001',
           functionalCurrency: 'SAR',
           timezone: 'Asia/Riyadh',
+          initializeFiscalYear: false,
         },
         initialBranch: {
           code: 'BR1',
@@ -167,6 +169,8 @@ describe(
         scopes: ['*'],
         userScopes: [{ scopeType: 'TENANT', scopeEntityId: tenantId }],
       } as any;
+
+      await resetTestEntityCoa(dbService, ctxAdmin, le1Id);
 
       // Second branch + second legal entity under Tenant A
       await dbService.withTenantContext(ctxAdmin, async (tx) => {

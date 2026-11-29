@@ -180,6 +180,7 @@ describe(
           vatNumber: '310777777700001',
           functionalCurrency: 'SAR',
           timezone: 'Asia/Riyadh',
+          initializeFiscalYear: false,
         },
         initialBranch: {
           code: 'BR1',

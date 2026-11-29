@@ -84,10 +84,12 @@ describe('Restaurant Cloud — Delivery, Drivers & COD Settlement Module', () =>
     };
 
     const suffix = Date.now();
-    await dbService.db.insert(tenants).values([
-      { id: tenantAId, code: `del-a-${suffix}`, displayName: 'Delivery Tenant A', status: 'ACTIVE' },
-      { id: tenantBId, code: `del-b-${suffix}`, displayName: 'Delivery Tenant B', status: 'ACTIVE' },
-    ]);
+    await dbService.withTenantContext(ctxA, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantAId, code: `del-a-${suffix}`, displayName: 'Delivery Tenant A', status: 'ACTIVE' });
+    });
+    await dbService.withTenantContext(ctxB, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantBId, code: `del-b-${suffix}`, displayName: 'Delivery Tenant B', status: 'ACTIVE' });
+    });
 
     await dbService.withTenantContext(ctxA, async (tx) => {
       await tx.insert(legalEntities).values({

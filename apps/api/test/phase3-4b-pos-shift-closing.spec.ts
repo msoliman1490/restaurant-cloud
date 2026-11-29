@@ -39,6 +39,7 @@ import {
   tenantSubscriptions,
 } from '@restaurant-cloud/database';
 import { eq, and, sql } from 'drizzle-orm';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 import {
   BadRequestException,
   ConflictException,
@@ -134,6 +135,7 @@ describe(
           vatNumber: '310555555500003',
           functionalCurrency: 'SAR',
           timezone: 'Asia/Riyadh',
+          initializeFiscalYear: false,
         },
         initialBranch: {
           code: 'BR-SFT-01',
@@ -195,7 +197,8 @@ describe(
         endDate: `${currentYear}-12-31T23:59:59.000Z`,
       });
 
-      // 4. Create Complete Standard Chart of Accounts for Legal Entity 1
+      // 4. Create Complete Standard Chart of Accounts for Legal Entity 1 (clear Phase 4B auto-provisioned COA first)
+      await resetTestEntityCoa(dbService, sysCtx, legalEntity1Id);
       await accountingService.createAccount(sysCtx, {
         legalEntityId: legalEntity1Id,
         accountCode: '411000',

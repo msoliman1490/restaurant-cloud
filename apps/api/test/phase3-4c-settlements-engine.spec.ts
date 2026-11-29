@@ -312,13 +312,15 @@ describe(
       });
       tenant2Id = prov2.tenant.id;
 
-      // Second Legal Entity & Branch inside Tenant 1
+      // Second Legal Entity & Branch inside Tenant 1 (without default branch so test creates BR-02 explicitly)
       const le2 = await tenantService.createLegalEntity(sysCtx, {
         legalName: 'شركة ثانية ذ.م.م',
         commercialName: 'Second Legal Entity',
         vatNumber: '310999999900003',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        createDefaultBranch: false,
+        createDefaultWarehouse: false,
       });
       legalEntity2Id = le2.id;
 
@@ -330,14 +332,18 @@ describe(
       });
       branch2Id = br2.id;
 
-      // Create Open Fiscal Period for LE1
+      // Ensure Open Fiscal Period for LE1 (reuse Phase 4B auto-provisioned FY2026 periods if already present)
       const currentYear = new Date().getFullYear();
-      await accountingService.createFiscalPeriod(sysCtx, {
-        legalEntityId: legalEntity1Id,
-        periodName: `FY-${currentYear}`,
-        startDate: `${currentYear}-01-01T00:00:00.000Z`,
-        endDate: `${currentYear}-12-31T23:59:59.000Z`,
-      });
+      try {
+        await accountingService.createFiscalPeriod(sysCtx, {
+          legalEntityId: legalEntity1Id,
+          periodName: `FY-${currentYear}`,
+          startDate: `${currentYear}-01-01T00:00:00.000Z`,
+          endDate: `${currentYear}-12-31T23:59:59.000Z`,
+        });
+      } catch (err: any) {
+        if (!String(err?.message || '').includes('تتداخل الفترة المالية')) throw err;
+      }
 
       // Standard Chart of Accounts for LE1
       await ensureCoaAccount(legalEntity1Id, '411000', 'مبيعات', 'Sales Revenue', AccountType.REVENUE, NormalBalance.CREDIT);

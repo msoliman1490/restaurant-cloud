@@ -1,4 +1,4 @@
-import { eq, inArray, and } from 'drizzle-orm';
+import { eq, inArray, and, isNull } from 'drizzle-orm';
 import {
   tenants,
   users,
@@ -176,4 +176,130 @@ export async function cleanupTestTenants(params: {
       // Expected if user still referenced by immutable log actor FK
     }
   }
+}
+
+/**
+ * Phase 10 Fixture Helper: Idempotent COA account lookup/creation for legacy test setup.
+ * Since Phase 4B auto-provisions the 47-account standard COA on onboardTenant / createLegalEntity,
+ * legacy test `beforeAll` hooks that create standard codes (e.g. 1000, 1110, 4000) should reuse
+ * the provisioned account if it exists or create it via accountingService.createAccount otherwise.
+ * NOTE: Never use this in negative test cases asserting duplicate-code ConflictException!
+ */
+export async function ensureTestAccount(
+  accountingService: { createAccount: (ctx: any, dto: any) => Promise<any> },
+  dbService: { withTenantContext: (ctx: any, fn: (tx: any) => Promise<any>) => Promise<any> },
+  context: any,
+  dto: {
+    legalEntityId: string;
+    accountCode?: string;
+    code?: string;
+    [key: string]: any;
+  },
+): Promise<any> {
+  const code = dto.accountCode ?? dto.code;
+  if (code) {
+    const existing = await dbService.withTenantContext(context, async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(chartOfAccounts)
+        .where(
+          and(
+            eq(chartOfAccounts.tenantId, context.tenantId),
+            eq(chartOfAccounts.legalEntityId, dto.legalEntityId),
+            eq(chartOfAccounts.accountCode, code),
+          ),
+        );
+      return row;
+    });
+    if (existing) {
+      return existing;
+    }
+  }
+  return accountingService.createAccount(context, dto);
+}
+
+/**
+ * Phase 10 Fixture Helper: Clear Phase 4B auto-provisioned COA & account_mappings on a freshly
+ * onboarded test legal entity in `beforeAll` when a legacy Phase 1–3 test intentionally builds
+ * its own custom COA hierarchy and account mappings from scratch.
+ */
+export async function resetTestEntityCoa(
+  dbService: { withTenantContext: (ctx: any, fn: (tx: any) => Promise<any>) => Promise<any> },
+  context: any,
+  legalEntityId: string,
+): Promise<void> {
+  await dbService.withTenantContext(context, async (tx) => {
+    await tx
+      .delete(accountMappings)
+      .where(
+        and(
+          eq(accountMappings.tenantId, context.tenantId),
+          eq(accountMappings.legalEntityId, legalEntityId),
+        ),
+      );
+    await tx
+      .delete(chartOfAccounts)
+      .where(
+        and(
+          eq(chartOfAccounts.tenantId, context.tenantId),
+          eq(chartOfAccounts.legalEntityId, legalEntityId),
+        ),
+      );
+  });
+}
+
+/**
+ * Phase 10 Fixture Helper: Upsert an account_mappings row in legacy test `beforeAll` setup.
+ * Phase 4B auto-provisions default company-level account mappings; this replaces any existing
+ * mapping for the same (legalEntityId, mappingKey, branchId) before inserting the test's mapping.
+ */
+export async function upsertTestAccountMapping(
+  dbService: { withTenantContext: (ctx: any, fn: (tx: any) => Promise<any>) => Promise<any> },
+  context: any,
+  values: {
+    tenantId?: string;
+    legalEntityId: string;
+    branchId?: string | null;
+    mappingKey: string;
+    accountId: string;
+    isActive?: boolean;
+  },
+): Promise<void> {
+  const tId = values.tenantId ?? context.tenantId;
+  await dbService.withTenantContext(context, async (tx) => {
+    const branchCond = values.branchId
+      ? eq(accountMappings.branchId, values.branchId)
+      : isNull(accountMappings.branchId);
+    await tx
+      .delete(accountMappings)
+      .where(
+        and(
+          eq(accountMappings.tenantId, tId),
+          eq(accountMappings.legalEntityId, values.legalEntityId),
+          eq(accountMappings.mappingKey, values.mappingKey),
+          branchCond,
+        ),
+      );
+    await tx.insert(accountMappings).values({
+      ...values,
+      tenantId: tId,
+    });
+  });
+}
+
+/**
+ * Phase 10 Fixture Helper: Raise maxBranches on a test tenant's subscription when the test
+ * legitimately creates more branches than the default STARTER plan quota (2).
+ */
+export async function setTestTenantMaxBranches(
+  dbService: { withTenantContext: (ctx: any, fn: (tx: any) => Promise<any>) => Promise<any> },
+  context: any,
+  maxBranches: number,
+): Promise<void> {
+  await dbService.withTenantContext(context, async (tx) => {
+    await tx
+      .update(tenantSubscriptions)
+      .set({ maxBranches })
+      .where(eq(tenantSubscriptions.tenantId, context.tenantId));
+  });
 }

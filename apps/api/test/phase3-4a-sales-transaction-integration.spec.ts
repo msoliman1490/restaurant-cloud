@@ -46,6 +46,7 @@ import {
 } from '@restaurant-cloud/database';
 import { eq, and } from 'drizzle-orm';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { resetTestEntityCoa, setTestTenantMaxBranches } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & COGS Integration Spec', { timeout: 90000 }, () => {
   let dbService: DatabaseService;
@@ -122,6 +123,7 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
         vatNumber: '310987654300003',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        initializeFiscalYear: false,
       },
       initialBranch: {
         code: 'BR-POS-01',
@@ -148,6 +150,9 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
       scopes: ['*'],
     };
 
+    // Allow multi-branch/multi-entity test setup under STARTER plan
+    await setTestTenantMaxBranches(dbService, sysCtx, 10);
+
     // 2. Onboard Second Legal Entity for multi-company isolation tests
     const le2 = await tenantService.createLegalEntity(sysCtx, {
       legalName: 'شركة المطاعم الشقيقة ذ.م.م',
@@ -155,6 +160,8 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
       vatNumber: '310888888800003',
       functionalCurrency: 'SAR',
       timezone: 'Asia/Riyadh',
+      createDefaultBranch: false,
+      createDefaultWarehouse: false,
     });
     legalEntity2Id = le2.id;
 
@@ -167,7 +174,8 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
       endDate: `${currentYear}-12-31T23:59:59.000Z`,
     });
 
-    // 4. Create Standard COA Accounts for Legal Entity 1
+    // 4. Create Standard COA Accounts for Legal Entity 1 (clear Phase 4B auto-provisioned COA first)
+    await resetTestEntityCoa(dbService, sysCtx, legalEntity1Id);
     const salesAcc = await accountingService.createAccount(sysCtx, {
       legalEntityId: legalEntity1Id,
       accountCode: '411000',

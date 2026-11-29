@@ -21,6 +21,7 @@ import { eq, and } from 'drizzle-orm';
 import { randomUUID } from 'crypto';
 import * as path from 'path';
 import * as fs from 'fs';
+import { resetTestEntityCoa, setTestTenantMaxBranches } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Phase 3.3: Central Accounting Mapping & Branch Overrides Spec', { timeout: 120000 }, () => {
   let dbService: DatabaseService;
@@ -106,6 +107,7 @@ describe('Restaurant Cloud — Phase 3.3: Central Accounting Mapping & Branch Ov
         vatNumber: '310123456700003',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        initializeFiscalYear: false,
       },
       initialBranch: {
         code: 'BR-01',
@@ -133,6 +135,9 @@ describe('Restaurant Cloud — Phase 3.3: Central Accounting Mapping & Branch Ov
       scopes: ['*'],
     };
 
+    // Allow 3 test branches under STARTER subscription quota
+    await setTestTenantMaxBranches(dbService, sysCtx, 10);
+
     console.log('[DEBUG] 2. Creating Branch 2...');
     // 2. Create Branch 2 under Legal Entity 1
     const b2 = await tenantService.createBranch(sysCtx, {
@@ -153,6 +158,8 @@ describe('Restaurant Cloud — Phase 3.3: Central Accounting Mapping & Branch Ov
       vatNumber: '310999999900003',
       functionalCurrency: 'SAR',
       timezone: 'Asia/Riyadh',
+      createDefaultBranch: false,
+      createDefaultWarehouse: false,
     });
     legalEntity2Id = entity2.id;
 
@@ -167,6 +174,8 @@ describe('Restaurant Cloud — Phase 3.3: Central Accounting Mapping & Branch Ov
     console.log('[DEBUG] Entity 2 and Branch 3 created');
 
     console.log('[DEBUG] 4. Creating COA Accounts...');
+    await resetTestEntityCoa(dbService, sysCtx, legalEntity1Id);
+    await resetTestEntityCoa(dbService, sysCtx, legalEntity2Id);
     // 4. Create COA Accounts for Legal Entity 1
     // Revenue - Company Level Sales
     const salesComp = await accountingService.createAccount(sysCtx, {

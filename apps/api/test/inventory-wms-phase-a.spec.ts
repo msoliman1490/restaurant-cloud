@@ -4,6 +4,8 @@ import { AuditService } from '../src/modules/audit/audit.service';
 import { TenantService } from '../src/modules/tenant/tenant.service';
 import { CatalogService } from '../src/modules/catalog/catalog.service';
 import { InventoryService } from '../src/modules/inventory/inventory.service';
+import { PostingEngineService } from '../src/modules/accounting/posting-engine.service';
+import { DocumentNumberingService } from '../src/common/operations/document-numbering.service';
 import { OperationsFrameworkService } from '../src/common/operations/operations-framework.service';
 import {
   TenantContext,
@@ -50,7 +52,9 @@ describe('Restaurant Cloud — Advanced Inventory & Warehouse Management (Phase 
     tenantService = new TenantService(dbService, auditService);
     const opsService = new OperationsFrameworkService(dbService, auditService);
     catalogService = new CatalogService(dbService, auditService, opsService);
-    inventoryService = new InventoryService(dbService, auditService);
+    const postingEngine = new PostingEngineService(dbService, auditService);
+    const docNumbering = new DocumentNumberingService(dbService, auditService);
+    inventoryService = new InventoryService(dbService, auditService, postingEngine, opsService, docNumbering);
 
     // 1. Provision Test Tenant
     const tenantResult = await tenantService.onboardTenant({

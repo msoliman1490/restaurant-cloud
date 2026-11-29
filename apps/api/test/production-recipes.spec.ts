@@ -87,10 +87,12 @@ describe('Restaurant Cloud — Production & Recipes Full Lifecycle', { timeout: 
     };
 
     const suffix = Date.now();
-    await dbService.db.insert(tenants).values([
-      { id: tenantAId, code: `prod-a-${suffix}`, displayName: 'Production Tenant A', status: 'ACTIVE' },
-      { id: tenantBId, code: `prod-b-${suffix}`, displayName: 'Production Tenant B', status: 'ACTIVE' },
-    ]);
+    await dbService.withTenantContext(ctxA, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantAId, code: `prod-a-${suffix}`, displayName: 'Production Tenant A', status: 'ACTIVE' });
+    });
+    await dbService.withTenantContext(ctxB, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantBId, code: `prod-b-${suffix}`, displayName: 'Production Tenant B', status: 'ACTIVE' });
+    });
 
     await dbService.withTenantContext(ctxA, async (tx) => {
       await tx.insert(legalEntities).values([

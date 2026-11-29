@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { ExecutionContext, ForbiddenException, ConflictException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { eq, and } from 'drizzle-orm';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 import { DatabaseService } from '../src/database/database.service';
 import { AuditService } from '../src/modules/audit/audit.service';
 import { TenantService } from '../src/modules/tenant/tenant.service';
@@ -98,6 +99,7 @@ describe('POS Printing & Sales Returns — Permissions, Idempotency & Receipt In
         vatNumber: '310555555500003',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        initializeFiscalYear: false,
       },
       initialBranch: {
         code: 'BR-PR-01',
@@ -132,7 +134,8 @@ describe('POS Printing & Sales Returns — Permissions, Idempotency & Receipt In
       endDate: `${currentYear}-12-31T23:59:59.000Z`,
     });
 
-    // Standard COA accounts & mappings
+    // Standard COA accounts & mappings (clear Phase 4B auto-provisioned COA first)
+    await resetTestEntityCoa(dbService, sysCtx, legalEntityId);
     const salesAcc = await accountingService.createAccount(sysCtx, {
       legalEntityId,
       accountCode: '411000',

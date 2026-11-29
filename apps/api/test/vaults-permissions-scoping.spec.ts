@@ -18,6 +18,7 @@ import {
 } from '@restaurant-cloud/domain-kernel';
 import * as path from 'path';
 import * as fs from 'fs';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Cash Vaults 9 Independent Granular Permissions & Scoping Spec', { timeout: 120000 }, () => {
   let dbService: DatabaseService;
@@ -152,11 +153,14 @@ describe('Restaurant Cloud — Cash Vaults 9 Independent Granular Permissions & 
         vatNumber: '310222222200003',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        createDefaultBranch: false,
+        createDefaultWarehouse: false,
       }
     );
     legalEntity2Id = ent2.id;
 
-    // 4. Create COA accounts
+    // 4. Create COA accounts (clear Phase 4B auto-provisioned COA for isolated fixture)
+    await resetTestEntityCoa(dbService, rootContext, legalEntity1Id);
     const c1 = await accountingService.createAccount(rootContext, {
       legalEntityId: legalEntity1Id,
       accountCode: '111110',

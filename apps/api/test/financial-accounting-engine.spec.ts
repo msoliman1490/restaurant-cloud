@@ -3,6 +3,8 @@ import { DatabaseService } from '../src/database/database.service';
 import { AuditService } from '../src/modules/audit/audit.service';
 import { TenantService } from '../src/modules/tenant/tenant.service';
 import { AccountingService } from '../src/modules/accounting/accounting.service';
+import { OperationsFrameworkService } from '../src/common/operations/operations-framework.service';
+import { DocumentNumberingService } from '../src/common/operations/document-numbering.service';
 import { PostingEngineService } from '../src/modules/accounting/posting-engine.service';
 import { TenantContext, AccountType, NormalBalance, JournalType, DefaultAccountMappingKey } from '@restaurant-cloud/domain-kernel';
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
@@ -51,7 +53,9 @@ describe('Restaurant Cloud — Advanced Financial Management & Accounting Engine
     auditService = new AuditService(dbService);
     tenantService = new TenantService(dbService, auditService);
     postingEngine = new PostingEngineService(dbService, auditService);
-    accountingService = new AccountingService(dbService, auditService, postingEngine);
+    const opsService = new OperationsFrameworkService(dbService, auditService);
+    const docNumbering = new DocumentNumberingService(dbService, auditService);
+    accountingService = new AccountingService(dbService, auditService, postingEngine, opsService, docNumbering);
 
     // 1. Provision Test Tenant
     const tenantResult = await tenantService.onboardTenant({

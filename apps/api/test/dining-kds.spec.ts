@@ -33,6 +33,7 @@ import {
   unitsOfMeasure,
 } from '@restaurant-cloud/database';
 import { eq, and } from 'drizzle-orm';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Dining, Tables, KDS & Integrated Checkout', { timeout: 120000 }, () => {
   let dbService: DatabaseService;
@@ -73,7 +74,7 @@ describe('Restaurant Cloud — Dining, Tables, KDS & Integrated Checkout', { tim
     tenantService = new TenantService(dbService, auditService);
     const opsService = new OperationsFrameworkService(dbService, auditService);
     const postingEngine = new PostingEngineService(dbService, auditService);
-    const accountingService = new AccountingService(dbService, auditService, opsService);
+    const accountingService = new AccountingService(dbService, auditService, postingEngine, opsService);
     catalogService = new CatalogService(dbService, auditService, opsService);
     inventoryService = new InventoryService(dbService, auditService, postingEngine, opsService);
     const productionService = new ProductionService(dbService, auditService, postingEngine, opsService);
@@ -100,6 +101,7 @@ describe('Restaurant Cloud — Dining, Tables, KDS & Integrated Checkout', { tim
         vatNumber: '310444555600003',
         functionalCurrency: 'SAR',
         timezone: 'Asia/Riyadh',
+        initializeFiscalYear: false,
       },
       initialBranch: {
         code: 'BR-DIN-A1',
@@ -159,6 +161,7 @@ describe('Restaurant Cloud — Dining, Tables, KDS & Integrated Checkout', { tim
     };
 
     // Setup warehouse, device, cash vault, fiscal period, COA mappings, UOM, and 2 items
+    await resetTestEntityCoa(dbService, ctxA, leA1Id);
     await dbService.withTenantContext(ctxA, async (tx) => {
       const [uom] = await tx
         .insert(unitsOfMeasure)

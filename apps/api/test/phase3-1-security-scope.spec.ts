@@ -24,6 +24,7 @@ import { eq } from 'drizzle-orm';
 import { randomUUID } from 'crypto';
 import * as path from 'path';
 import * as fs from 'fs';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Phase 3.1: Security, Financial RLS & Branch Scoping Spec', { timeout: 90000 }, () => {
   let dbService: DatabaseService;
@@ -154,7 +155,8 @@ describe('Restaurant Cloud — Phase 3.1: Security, Financial RLS & Branch Scopi
       userScopes: [{ id: randomUUID(), membershipId: randomUUID(), scopeType: 'GLOBAL' }],
     };
 
-    // Asset root in Tenant A
+    // Asset root in Tenant A (clear Phase 4B auto-provisioned COA for isolated fixture)
+    await resetTestEntityCoa(dbService, adminContextA, legalEntityAId);
     const rootAsset = await accountingService.createAccount(adminContextA, {
       legalEntityId: legalEntityAId,
       accountCode: '100000',

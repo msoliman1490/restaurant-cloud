@@ -114,6 +114,7 @@ describe(
           vatNumber: '310999999900036',
           functionalCurrency: 'SAR',
           timezone: 'Asia/Riyadh',
+          initializeFiscalYear: false,
         },
         initialBranch: {
           code: 'BR1',
@@ -161,6 +162,7 @@ describe(
           vatNumber: '310999999900037',
           functionalCurrency: 'SAR',
           timezone: 'Asia/Riyadh',
+          initializeFiscalYear: false,
         },
         initialBranch: {
           code: 'BRB1',

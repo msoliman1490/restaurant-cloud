@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { ConflictException } from '@nestjs/common';
 import { eq, and } from 'drizzle-orm';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 import { DatabaseService } from '../src/database/database.service';
 import { AuditService } from '../src/modules/audit/audit.service';
 import { TenantService } from '../src/modules/tenant/tenant.service';
@@ -121,6 +122,7 @@ describe(
           vatNumber: '310999888700003',
           functionalCurrency: 'SAR',
           timezone: 'Asia/Riyadh',
+          initializeFiscalYear: false,
         },
         initialBranch: {
           code: 'BR-OFF-01',
@@ -147,7 +149,8 @@ describe(
         scopes: ['*'],
       };
 
-      // 2. Fiscal Period & COA Accounts
+      // 2. Fiscal Period & COA Accounts (clear Phase 4B auto-provisioned COA for isolated fixture)
+      await resetTestEntityCoa(dbService, sysCtx, legalEntityId);
       const currentYear = new Date().getFullYear();
       await accountingService.createFiscalPeriod(sysCtx, {
         legalEntityId,

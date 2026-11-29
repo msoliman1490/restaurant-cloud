@@ -380,72 +380,72 @@ export class AuthService {
   }
 
   async getMe(context: TenantContext) {
-    const db = this.dbService.db;
-
-    const [user] = await db
-      .select({
-        id: users.id,
-        email: users.email,
-        displayName: users.displayName,
-        isPlatformAdmin: users.isPlatformAdmin,
-        emailVerifiedAt: users.emailVerifiedAt,
-        phoneVerifiedAt: users.phoneVerifiedAt,
-      })
-      .from(users)
-      .where(eq(users.id, context.userId))
-      .limit(1);
-
-    if (!user) throw new NotFoundException('User not found');
-
-    const [tenant] = await db
-      .select({
-        id: tenants.id,
-        code: tenants.code,
-        name: tenants.displayName,
-      })
-      .from(tenants)
-      .where(eq(tenants.id, context.tenantId))
-      .limit(1);
-
-    const memberships = await db
-      .select({
-        tenantId: userMemberships.tenantId,
-        roleId: userMemberships.roleId,
-        tenantCode: tenants.code,
-        tenantName: tenants.displayName,
-      })
-      .from(userMemberships)
-      .innerJoin(tenants, eq(userMemberships.tenantId, tenants.id))
-      .where(
-        and(
-          eq(userMemberships.userId, user.id),
-          eq(userMemberships.status, 'ACTIVE')
-        )
-      );
-
-    const activeMembership = memberships.find((m) => m.tenantId === context.tenantId);
-
-    let roleName = 'Member';
-    if (activeMembership) {
-      const [role] = await db
-        .select({ name: roles.name })
-        .from(roles)
-        .where(eq(roles.id, activeMembership.roleId))
+    return await this.dbService.withTenantContext(context, async (tx) => {
+      const [user] = await tx
+        .select({
+          id: users.id,
+          email: users.email,
+          displayName: users.displayName,
+          isPlatformAdmin: users.isPlatformAdmin,
+          emailVerifiedAt: users.emailVerifiedAt,
+          phoneVerifiedAt: users.phoneVerifiedAt,
+        })
+        .from(users)
+        .where(eq(users.id, context.userId))
         .limit(1);
-      if (role) roleName = role.name;
-    }
 
-    return {
-      user,
-      role: { name: roleName },
-      activeTenant: tenant,
-      permissions: context.scopes || [],
-      availableTenants: memberships.map((m) => ({
-        id: m.tenantId,
-        code: m.tenantCode,
-        name: m.tenantName,
-      })),
-    };
+      if (!user) throw new NotFoundException('User not found');
+
+      const [tenant] = await tx
+        .select({
+          id: tenants.id,
+          code: tenants.code,
+          name: tenants.displayName,
+        })
+        .from(tenants)
+        .where(eq(tenants.id, context.tenantId))
+        .limit(1);
+
+      const memberships = await tx
+        .select({
+          tenantId: userMemberships.tenantId,
+          roleId: userMemberships.roleId,
+          tenantCode: tenants.code,
+          tenantName: tenants.displayName,
+        })
+        .from(userMemberships)
+        .innerJoin(tenants, eq(userMemberships.tenantId, tenants.id))
+        .where(
+          and(
+            eq(userMemberships.userId, user.id),
+            eq(userMemberships.status, 'ACTIVE')
+          )
+        );
+
+      const activeMembership = memberships.find((m) => m.tenantId === context.tenantId);
+
+      let roleName = 'Member';
+      if (activeMembership) {
+        const [role] = await tx
+          .select({ name: roles.name })
+          .from(roles)
+          .where(eq(roles.id, activeMembership.roleId))
+          .limit(1);
+        if (role) roleName = role.name;
+      }
+
+      return {
+        user,
+        role: { name: roleName },
+        activeTenant: tenant,
+        permissions: context.scopes || [],
+        availableTenants: memberships.map((m) => ({
+          id: m.tenantId,
+          code: m.tenantCode,
+          name: m.tenantName,
+        })),
+      };
+    });
   }
 
   private isPermissionCovered(callerPerms: string[], requiredPerm: string): boolean {
@@ -673,26 +673,25 @@ export class AuthService {
 
     if (!existingUser) throw new Error('Failed to create or retrieve user');
 
-    // Check if membership already exists in this tenant
-    const [existingMembership] = await db
-      .select()
-      .from(userMemberships)
-      .where(
-        and(
-          eq(userMemberships.tenantId, context.tenantId),
-          eq(userMemberships.userId, existingUser.id)
-        )
-      )
-      .limit(1);
-
-    if (existingMembership) {
-      throw new ConflictException(
-        `User '${existingUser.email}' is already a member of this organization`
-      );
-    }
-
-    // Create Membership and Scopes inside atomic Tenant Context transaction
+    // Check membership & create Membership + Scopes inside atomic Tenant Context transaction
     return await this.dbService.withTenantContext(context, async (tx) => {
+      const [existingMembership] = await tx
+        .select()
+        .from(userMemberships)
+        .where(
+          and(
+            eq(userMemberships.tenantId, context.tenantId),
+            eq(userMemberships.userId, existingUser!.id)
+          )
+        )
+        .limit(1);
+
+      if (existingMembership) {
+        throw new ConflictException(
+          `User '${existingUser!.email}' is already a member of this organization`
+        );
+      }
+
       const [membership] = await tx
         .insert(userMemberships)
         .values({

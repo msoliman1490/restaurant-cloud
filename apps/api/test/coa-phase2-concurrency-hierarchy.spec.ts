@@ -14,6 +14,7 @@ import { chartOfAccounts } from '@restaurant-cloud/database';
 import { eq } from 'drizzle-orm';
 import * as path from 'path';
 import * as fs from 'fs';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Phase 2 COA Concurrency, Hierarchy & Contra Spec', { timeout: 90000 }, () => {
   let dbService: DatabaseService;
@@ -86,7 +87,8 @@ describe('Restaurant Cloud — Phase 2 COA Concurrency, Hierarchy & Contra Spec'
       roles: ['TENANT_OWNER'],
     };
 
-    // 2. Setup Baseline Root Hierarchy: 100000 -> 110000 -> 111000
+    // 2. Setup Baseline Root Hierarchy: 100000 -> 110000 -> 111000 (clear Phase 4B auto-provisioned COA first)
+    await resetTestEntityCoa(dbService, tenantContext, legalEntityId);
     const rootAsset = await accountingService.createAccount(tenantContext, {
       legalEntityId,
       accountCode: '100000',

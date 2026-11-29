@@ -4,6 +4,7 @@ import { AuditService } from '../src/modules/audit/audit.service';
 import { TenantService } from '../src/modules/tenant/tenant.service';
 import { CatalogService } from '../src/modules/catalog/catalog.service';
 import { InventoryService } from '../src/modules/inventory/inventory.service';
+import { DocumentNumberingService } from '../src/common/operations/document-numbering.service';
 import { PostingEngineService } from '../src/modules/accounting/posting-engine.service';
 import { OperationsFrameworkService } from '../src/common/operations/operations-framework.service';
 import {
@@ -55,7 +56,8 @@ describe('Restaurant Cloud — Advanced WMS Phase B (Stock Transfers & Stocktaki
     const postingEngine = new PostingEngineService(dbService, auditService);
     const opsService = new OperationsFrameworkService(dbService, auditService);
     catalogService = new CatalogService(dbService, auditService, opsService);
-    inventoryService = new InventoryService(dbService, auditService, postingEngine, opsService);
+    const docNumbering = new DocumentNumberingService(dbService, auditService);
+    inventoryService = new InventoryService(dbService, auditService, postingEngine, opsService, docNumbering);
 
     // 1. Onboard dedicated tenant
     const tenantResult = await tenantService.onboardTenant({

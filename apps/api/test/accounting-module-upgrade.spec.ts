@@ -22,6 +22,7 @@ import {
 import { eq, and } from 'drizzle-orm';
 import * as path from 'path';
 import * as fs from 'fs';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Accounting Module UX & Functional Upgrade Spec', { timeout: 90000 }, () => {
   let dbService: DatabaseService;
@@ -104,7 +105,8 @@ describe('Restaurant Cloud — Accounting Module UX & Functional Upgrade Spec', 
       roles: ['TENANT_OWNER'],
     };
 
-    // 2. Setup Chart of Accounts hierarchy
+    // 2. Setup Chart of Accounts hierarchy (clear Phase 4B auto-provisioned COA for isolated hierarchy fixture)
+    await resetTestEntityCoa(dbService, tenantContext, legalEntityId);
     // Root Asset Header (Summary, isPostable = false)
     const rootAsset = await accountingService.createAccount(tenantContext, {
       legalEntityId,

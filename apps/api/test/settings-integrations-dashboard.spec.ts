@@ -70,10 +70,12 @@ describe('Restaurant Cloud — Settings, Industry Packs, Integrations, WhatsApp 
     };
 
     const suffix = Date.now();
-    await dbService.db.insert(tenants).values([
-      { id: tenantAId, code: `set-a-${suffix}`, displayName: 'Settings Tenant A', status: 'ACTIVE' },
-      { id: tenantBId, code: `set-b-${suffix}`, displayName: 'Settings Tenant B', status: 'ACTIVE' },
-    ]);
+    await dbService.withTenantContext(ctxA, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantAId, code: `set-a-${suffix}`, displayName: 'Settings Tenant A', status: 'ACTIVE' });
+    });
+    await dbService.withTenantContext(ctxB, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantBId, code: `set-b-${suffix}`, displayName: 'Settings Tenant B', status: 'ACTIVE' });
+    });
 
     await dbService.withTenantContext(ctxA, async (tx) => {
       await tx.insert(legalEntities).values({

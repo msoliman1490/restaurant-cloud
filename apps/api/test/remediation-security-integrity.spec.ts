@@ -6,6 +6,7 @@ import * as fs from 'fs';
 import { BadRequestException, RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { eq, and, sql } from 'drizzle-orm';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 import { DatabaseService } from '../src/database/database.service';
 import { AuditService } from '../src/modules/audit/audit.service';
@@ -144,6 +145,7 @@ describe(
           vatNumber: '310777777700003',
           functionalCurrency: 'SAR',
           timezone: 'Asia/Riyadh',
+          initializeFiscalYear: false,
         },
         initialBranch: {
           code: 'BR-QA-01',
@@ -181,7 +183,8 @@ describe(
         endDate: `${currentYear}-12-31T23:59:59.000Z`,
       });
 
-      // Create COA Accounts & Default Mappings
+      // Create COA Accounts & Default Mappings (clear Phase 4B auto-provisioned COA first)
+      await resetTestEntityCoa(dbService, sysCtx, legalEntityId);
       const salesAcc = await accountingService.createAccount(sysCtx, {
         legalEntityId,
         accountCode: '411000',

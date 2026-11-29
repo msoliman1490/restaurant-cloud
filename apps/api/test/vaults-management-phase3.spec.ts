@@ -16,6 +16,7 @@ import { cashVaults, vaultTransactions } from '@restaurant-cloud/database';
 import { eq } from 'drizzle-orm';
 import * as path from 'path';
 import * as fs from 'fs';
+import { resetTestEntityCoa } from './helpers/cleanup-test-tenant';
 
 describe('Restaurant Cloud — Phase 3 Cash Vaults & Financial Movements Engine Spec', { timeout: 90000 }, () => {
   let dbService: DatabaseService;
@@ -96,7 +97,8 @@ describe('Restaurant Cloud — Phase 3 Cash Vaults & Financial Movements Engine 
       roles: ['TENANT_OWNER'],
     };
 
-    // 4. Create COA accounts for testing
+    // 4. Create COA accounts for testing (clear Phase 4B auto-provisioned COA for isolated fixture)
+    await resetTestEntityCoa(dbService, tenantContext, legalEntityId);
     const cashAcc1 = await accountingService.createAccount(tenantContext, {
       legalEntityId,
       accountCode: '111101',

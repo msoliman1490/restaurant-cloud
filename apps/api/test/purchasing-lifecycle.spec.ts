@@ -95,10 +95,12 @@ describe('Restaurant Cloud — Purchasing Full Lifecycle (Staging DB)', { timeou
     };
 
     const suffix = Date.now();
-    await dbService.db.insert(tenants).values([
-      { id: tenantAId, code: `purch-a-${suffix}`, displayName: 'Purchasing Tenant A', status: 'ACTIVE' },
-      { id: tenantBId, code: `purch-b-${suffix}`, displayName: 'Purchasing Tenant B', status: 'ACTIVE' },
-    ]);
+    await dbService.withTenantContext(ctxA, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantAId, code: `purch-a-${suffix}`, displayName: 'Purchasing Tenant A', status: 'ACTIVE' });
+    });
+    await dbService.withTenantContext(ctxB, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantBId, code: `purch-b-${suffix}`, displayName: 'Purchasing Tenant B', status: 'ACTIVE' });
+    });
 
     const seedTenant = async (
       ctx: TenantContext,

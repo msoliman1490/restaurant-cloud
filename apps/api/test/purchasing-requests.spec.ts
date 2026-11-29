@@ -91,10 +91,12 @@ describe('Restaurant Cloud — Purchase Requests & Pagination (Staging DB)', { t
     };
 
     const suffix = Date.now();
-    await dbService.db.insert(tenants).values([
-      { id: tenantAId, code: `pr-a-${suffix}`, displayName: 'PR Tenant A', status: 'ACTIVE' },
-      { id: tenantBId, code: `pr-b-${suffix}`, displayName: 'PR Tenant B', status: 'ACTIVE' },
-    ]);
+    await dbService.withTenantContext(ctxA, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantAId, code: `pr-a-${suffix}`, displayName: 'PR Tenant A', status: 'ACTIVE' });
+    });
+    await dbService.withTenantContext(ctxB, async (tx) => {
+      await tx.insert(tenants).values({ id: tenantBId, code: `pr-b-${suffix}`, displayName: 'PR Tenant B', status: 'ACTIVE' });
+    });
 
     await dbService.withTenantContext(ctxA, async (tx) => {
       await tx.insert(legalEntities).values({

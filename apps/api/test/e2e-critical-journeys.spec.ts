@@ -109,15 +109,11 @@ describe('Restaurant Cloud — HTTP E2E Critical User Journeys (Fastify app.inje
     dbService = app.get(DatabaseService);
     const passwordHash = await CryptoUtil.hashPassword(passwordPlain);
 
-    let allPerms = await dbService.db.select({ id: permissions.id }).from(permissions);
-    if (allPerms.length === 0) {
-      const [wildcard] = await dbService.db
-        .insert(permissions)
-        .values({ code: '*', module: 'SYSTEM', description: 'Wildcard admin permission' })
-        .onConflictDoNothing()
-        .returning({ id: permissions.id });
-      allPerms = wildcard ? [wildcard] : await dbService.db.select({ id: permissions.id }).from(permissions);
-    }
+    await dbService.db
+      .insert(permissions)
+      .values({ code: '*', module: 'SYSTEM', description: 'Wildcard admin permission' })
+      .onConflictDoNothing();
+    const allPerms = await dbService.db.select({ id: permissions.id }).from(permissions);
 
     const ctxA = {
       tenantId: tenantAId,

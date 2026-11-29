@@ -111,7 +111,7 @@ describe('Restaurant Cloud — HTTP E2E Critical User Journeys (Fastify app.inje
 
     await dbService.db
       .insert(permissions)
-      .values({ code: '*', module: 'SYSTEM', description: 'Wildcard admin permission' })
+      .values({ code: '*', resource: 'all', action: 'all', description: 'Full Superadmin Permissions' })
       .onConflictDoNothing();
     const allPerms = await dbService.db.select({ id: permissions.id }).from(permissions);
 

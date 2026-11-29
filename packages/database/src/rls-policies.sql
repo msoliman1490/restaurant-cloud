@@ -17,9 +17,21 @@ GRANT USAGE ON SCHEMA public TO rc_app_user;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO rc_app_user;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO rc_app_user;
 
--- 3. Strict Append-Only Enforcement for Audit Logs
+-- 3. Strict Append-Only Enforcement for Audit & Compliance Logs
 -- A) Revoke UPDATE, DELETE, and TRUNCATE at permission level:
 REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM rc_app_user;
+DO $$
+BEGIN
+  IF to_regclass('public.company_remediation_logs') IS NOT NULL THEN
+    REVOKE UPDATE, DELETE, TRUNCATE ON company_remediation_logs FROM rc_app_user;
+  END IF;
+  IF to_regclass('public.zatca_audit_logs') IS NOT NULL THEN
+    REVOKE UPDATE, DELETE, TRUNCATE ON zatca_audit_logs FROM rc_app_user;
+  END IF;
+  IF to_regclass('public.fiscal_period_closing_logs') IS NOT NULL THEN
+    REVOKE UPDATE, DELETE, TRUNCATE ON fiscal_period_closing_logs FROM rc_app_user;
+  END IF;
+END $$;
 
 -- B) Database Trigger Level Protection (Defense-in-Depth):
 CREATE OR REPLACE FUNCTION prevent_audit_log_modification()

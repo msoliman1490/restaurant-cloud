@@ -54,13 +54,17 @@ export const Navbar: React.FC<NavbarProps> = ({
     user,
     role,
     activeTenant,
+    activeLegalEntity,
     activeBranch,
     hierarchy,
+    selectLegalEntity,
     selectBranch,
+    hasPermission,
     logout,
   } = useAuth();
 
   const isEn = locale === 'en';
+  const [showEntityDropdown, setShowEntityDropdown] = useState(false);
   const [showBranchDropdown, setShowBranchDropdown] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
 
@@ -72,8 +76,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [notifLoading, setNotifLoading] = useState(false);
   const [notifError, setNotifError] = useState<string | null>(null);
 
+  const entityRef = useRef<HTMLDivElement>(null);
   const branchRef = useRef<HTMLDivElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
+  const canReadNotifications = hasPermission('tenant.read');
 
   const checkReadiness = useCallback(async () => {
     try {
@@ -93,6 +99,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   }, [checkReadiness]);
 
   const fetchNotifications = useCallback(async () => {
+    if (!canReadNotifications) {
+      setNotifications([]);
+      setNotifError(null);
+      return;
+    }
     setNotifLoading(true);
     setNotifError(null);
     try {
@@ -106,11 +117,12 @@ export const Navbar: React.FC<NavbarProps> = ({
     } finally {
       setNotifLoading(false);
     }
-  }, [isEn]);
+  }, [canReadNotifications, isEn]);
 
   const handleToggleNotifications = () => {
     const next = !showNotifications;
     setShowNotifications(next);
+    setShowEntityDropdown(false);
     setShowBranchDropdown(false);
     if (next) {
       fetchNotifications();
@@ -121,6 +133,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
+      if (entityRef.current && !entityRef.current.contains(target)) {
+        setShowEntityDropdown(false);
+      }
       if (branchRef.current && !branchRef.current.contains(target)) {
         setShowBranchDropdown(false);
       }
@@ -183,6 +198,62 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span>{isEn ? 'Isolated Workspace' : 'بيئة معزولة وآمنة'}</span>
         </span>
 
+        {/* Legal Entity (Company) Selector Dropdown */}
+        {hierarchy && hierarchy.legalEntities.length > 0 && (
+          <div className="relative" ref={entityRef}>
+            <button
+              type="button"
+              onClick={() => {
+                setShowEntityDropdown(!showEntityDropdown);
+                setShowBranchDropdown(false);
+                setShowNotifications(false);
+              }}
+              aria-label={isEn ? 'Select active company' : 'اختيار الشركة النشطة'}
+              aria-expanded={showEntityDropdown}
+              className="flex items-center gap-2 bg-emerald-50/70 hover:bg-emerald-100/70 border border-emerald-200 px-2.5 md:px-3 py-1.5 rounded-lg text-xs font-semibold text-emerald-900 transition-colors cursor-pointer"
+            >
+              <Building className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span className="max-w-[110px] md:max-w-[160px] truncate">
+                {isEn ? 'Company:' : 'الشركة:'}{' '}
+                {activeLegalEntity?.commercialName || activeLegalEntity?.legalName || (isEn ? 'Select' : 'اختر الشركة')}
+              </span>
+              <ChevronDown className="w-3 h-3 text-emerald-600 shrink-0" />
+            </button>
+
+            {showEntityDropdown && (
+              <div className="absolute top-full start-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-50 animate-fadeIn">
+                <div className="px-3 py-1.5 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100 mb-1">
+                  {isEn
+                    ? `Legal Entities (${hierarchy.legalEntities.length})`
+                    : `الشركات القانونية (${hierarchy.legalEntities.length})`}
+                </div>
+                {hierarchy.legalEntities.map((le) => (
+                  <button
+                    key={le.id}
+                    type="button"
+                    onClick={() => {
+                      selectLegalEntity(le.id);
+                      setShowEntityDropdown(false);
+                    }}
+                    className={`w-full text-start px-3 py-2 text-xs flex items-center justify-between hover:bg-emerald-50 transition-colors cursor-pointer ${
+                      activeLegalEntity?.id === le.id
+                        ? 'bg-emerald-50/80 text-emerald-700 font-bold'
+                        : 'text-slate-700'
+                    }`}
+                  >
+                    <span className="truncate">{le.commercialName || le.legalName}</span>
+                    {le.vatNumber && (
+                      <span className="text-[10px] text-slate-400 font-mono ms-2 shrink-0">
+                        {le.vatNumber.slice(-4)}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Branch Selector Dropdown */}
         {hierarchy && hierarchy.branches.length > 0 && (
           <div className="relative" ref={branchRef}>
@@ -190,6 +261,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               type="button"
               onClick={() => {
                 setShowBranchDropdown(!showBranchDropdown);
+                setShowEntityDropdown(false);
                 setShowNotifications(false);
               }}
               aria-label={isEn ? 'Select active branch' : 'اختيار الفرع النشط'}
@@ -204,14 +276,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
             </button>
 
-            {showBranchDropdown && (
+            {showBranchDropdown && (() => {
+              const entityBranches = hierarchy.branches.filter(
+                (b) => !activeLegalEntity || b.legalEntityId === activeLegalEntity.id
+              );
+              return (
               <div className="absolute top-full start-0 mt-1.5 w-60 bg-white border border-slate-200 rounded-xl shadow-xl py-2 z-50 animate-fadeIn">
                 <div className="px-3 py-1.5 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100 mb-1">
                   {isEn
-                    ? `Available Branches (${hierarchy.branches.length})`
-                    : `الفروع المتاحة (${hierarchy.branches.length})`}
+                    ? `Available Branches (${entityBranches.length})`
+                    : `الفروع المتاحة (${entityBranches.length})`}
                 </div>
-                {hierarchy.branches.map((b) => (
+                {entityBranches.map((b) => (
                   <button
                     key={b.id}
                     type="button"
@@ -232,7 +308,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </button>
                 ))}
               </div>
-            )}
+              );
+            })()}
           </div>
         )}
       </div>

@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "test": "pnpm --filter @restaurant-cloud/api exec vitest run --root ../../apps/web test/phase7-frontend-alignment.spec.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

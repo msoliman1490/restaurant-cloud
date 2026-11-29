@@ -5,10 +5,13 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
 import { CoaProvisioningService } from '../../common/operations/coa-provisioning.service';
+import { CompanyInitializationService } from '../../common/operations/company-initialization.service';
+import { OperationsFrameworkService } from '../../common/operations/operations-framework.service';
 import { CryptoUtil } from '../iam/crypto.util';
 import { invalidateTenantCache } from '../../common/guards/tenant-context.guard';
 import {
@@ -32,7 +35,7 @@ import {
   webhookReplayNonces,
   salesOrders,
   purchaseOrders,
-  supplierInvoices,
+  apInvoices,
   inventoryBalances,
   inventoryCostLayers,
   zatcaEgsCertificates,
@@ -86,11 +89,26 @@ const SECRET_CONFIG_KEYS = new Set([
 
 @Injectable()
 export class TenantService implements OnModuleInit {
+  private readonly coaProvisioning: CoaProvisioningService;
+  private readonly companyInitialization: CompanyInitializationService;
+
   constructor(
     private readonly dbService: DatabaseService,
     private readonly auditService: AuditService,
-    private readonly coaProvisioning: CoaProvisioningService
-  ) {}
+    @Optional() coaProvisioning?: CoaProvisioningService,
+    @Optional() companyInitialization?: CompanyInitializationService,
+    @Optional() opsFramework?: OperationsFrameworkService,
+  ) {
+    this.coaProvisioning = coaProvisioning ?? new CoaProvisioningService(auditService);
+    this.companyInitialization =
+      companyInitialization ??
+      new CompanyInitializationService(
+        dbService,
+        auditService,
+        opsFramework ?? new OperationsFrameworkService(dbService, auditService),
+        this.coaProvisioning,
+      );
+  }
 
   onModuleInit() {
     const env = (process.env.NODE_ENV || '').toLowerCase();
@@ -187,7 +205,7 @@ export class TenantService implements OnModuleInit {
 
       if (!newGroup) throw new Error('Failed to create default group');
 
-      // 3. Create Primary Legal Entity (including Saudi National Address if provided)
+      // 3. Create Primary Legal Entity (including Saudi National Address & FY config if provided)
       const [newLegalEntity] = await tx
         .insert(legalEntities)
         .values({
@@ -205,46 +223,45 @@ export class TenantService implements OnModuleInit {
           postalCode: dto.initialLegalEntity.postalCode,
           additionalNumber: dto.initialLegalEntity.additionalNumber,
           country: dto.initialLegalEntity.countryCode || 'SA',
+          fiscalYearStartMonth: dto.initialLegalEntity.fiscalYearStartMonth ?? 1,
+          fiscalYearStartDay: dto.initialLegalEntity.fiscalYearStartDay ?? 1,
         })
         .returning();
 
       if (!newLegalEntity) throw new Error('Failed to create legal entity');
 
-      // 3b. Automatically provision standard Chart of Accounts, Account Mappings & Document Sequences
-      await this.coaProvisioning.provisionLegalEntityDefaultsInTx(tx, {
+      // 3b-5. Unified Atomic Company Initialization (COA, Mappings, Sequences, Fiscal Year + 12 Periods, Branch & Warehouse)
+      const initResult = await this.companyInitialization.initializeLegalEntityInTx(tx, {
         tenantId: newTenant.id,
         legalEntityId: newLegalEntity.id,
         currency: newLegalEntity.functionalCurrency || 'SAR',
+        timezone: dto.timezone,
+        fiscalYearStartMonth: dto.initialLegalEntity.fiscalYearStartMonth ?? 1,
+        fiscalYearStartDay: dto.initialLegalEntity.fiscalYearStartDay ?? 1,
+        initializeFiscalYear: dto.initialLegalEntity.initializeFiscalYear !== false,
+        createDefaultBranch: true,
+        createDefaultWarehouse: true,
+        defaultBranchBusinessType: BusinessType.RESTAURANT,
+        defaultBranchCode: 'BR-01',
+        defaultBranchName: 'الفرع الرئيسي',
+        defaultWarehouseName: 'المستودع الرئيسي',
       });
 
-      // 4. Create Initial Operational Branch
-      const [newBranch] = await tx
-        .insert(branches)
-        .values({
-          tenantId: newTenant.id,
-          legalEntityId: newLegalEntity.id,
-          code: 'BR-01',
-          name: 'الفرع الرئيسي',
-          businessType: BusinessType.RESTAURANT,
-          timezone: dto.timezone,
-        })
-        .returning();
-
+      const [newBranch] = initResult.branch
+        ? await tx.select().from(branches).where(eq(branches.id, initResult.branch.id)).limit(1)
+        : [null];
       if (!newBranch) throw new Error('Failed to create branch');
 
-      // 5. Create Default Warehouse
-      const [newWarehouse] = await tx
-        .insert(warehouses)
-        .values({
-          tenantId: newTenant.id,
-          legalEntityId: newLegalEntity.id,
-          branchId: newBranch.id,
-          code: 'WH-01',
-          name: 'المستودع الرئيسي',
-        })
-        .returning();
-
+      const [newWarehouse] = initResult.warehouse
+        ? await tx.select().from(warehouses).where(eq(warehouses.id, initResult.warehouse.id)).limit(1)
+        : [null];
       if (!newWarehouse) throw new Error('Failed to create warehouse');
+
+      const [initializedLegalEntity] = await tx
+        .select()
+        .from(legalEntities)
+        .where(eq(legalEntities.id, newLegalEntity.id))
+        .limit(1);
 
       // 6. Create Initial Admin User
       const [adminUser] = await tx
@@ -421,9 +438,10 @@ export class TenantService implements OnModuleInit {
 
       return {
         tenant: newTenant,
-        legalEntity: newLegalEntity,
+        legalEntity: initializedLegalEntity ?? newLegalEntity,
         branch: newBranch,
         warehouse: newWarehouse,
+        initialization: initResult,
         subscription,
         activeIndustryPacks: [primaryPack],
         onboardingProgress: progress,
@@ -439,10 +457,64 @@ export class TenantService implements OnModuleInit {
   }
 
   /**
-   * Adds an independent legal entity under the tenant
+   * Adds an independent legal entity under the tenant and atomically runs unified
+   * CompanyInitializationService (COA, Mappings, Sequences, Fiscal Year + 12 Periods, Branch & Warehouse).
    */
-  async createLegalEntity(context: TenantContext, dto: CreateLegalEntityRequest) {
+  async createLegalEntity(
+    context: TenantContext,
+    dto: CreateLegalEntityRequest,
+    idempotencyKey?: string,
+  ) {
+    // 1. Server-side RBAC/Scope check: branch-scoped users cannot create a new legal entity
+    this.companyInitialization.assertLegalEntityAdminScope(context);
+
+    const effectiveIdempKey = (idempotencyKey || dto.idempotencyKey || '').trim() || null;
+
     return await this.dbService.withTenantContext(context, async (tx) => {
+      // 2. Serialize & replay idempotency by initializationIdempotencyKey
+      if (effectiveIdempKey) {
+        const createLock = `le-create-idemp:${context.tenantId}:${effectiveIdempKey}`;
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${createLock}))`);
+
+        const [existingByKey] = await tx
+          .select()
+          .from(legalEntities)
+          .where(
+            and(
+              eq(legalEntities.tenantId, context.tenantId),
+              eq(legalEntities.initializationIdempotencyKey, effectiveIdempKey),
+            ),
+          )
+          .limit(1);
+        if (existingByKey) {
+          const summary = await this.companyInitialization.initializeLegalEntityInTx(tx, {
+            tenantId: context.tenantId,
+            legalEntityId: existingByKey.id,
+            actorId: context.userId,
+            idempotencyKey: effectiveIdempKey,
+          });
+          return {
+            ...existingByKey,
+            provisioning: summary.coa,
+            initialization: summary,
+            idempotentHit: true,
+          };
+        }
+      }
+
+      // 3. Validate groupId ownership inside current tenant (never trust client-supplied groupId)
+      if (dto.groupId) {
+        const [grp] = await tx
+          .select({ id: groups.id })
+          .from(groups)
+          .where(and(eq(groups.tenantId, context.tenantId), eq(groups.id, dto.groupId)))
+          .limit(1);
+        if (!grp) {
+          throw new ForbiddenException('المجموعة التنظيمية المحددة غير موجودة أو لا تنتمي لهذا المستأجر');
+        }
+      }
+
+      // 4. Insert Legal Entity record
       const [entity] = await tx
         .insert(legalEntities)
         .values({
@@ -462,29 +534,69 @@ export class TenantService implements OnModuleInit {
           city: dto.city || null,
           shortAddress: dto.shortAddress ? dto.shortAddress.toUpperCase() : null,
           country: dto.country || 'المملكة العربية السعودية',
+          fiscalYearStartMonth: dto.fiscalYearStartMonth ?? 1,
+          fiscalYearStartDay: dto.fiscalYearStartDay ?? 1,
         })
         .returning();
 
       if (!entity) throw new Error('Failed to create legal entity');
 
-      const provisioning = await this.coaProvisioning.provisionLegalEntityDefaultsInTx(tx, {
+      // 5. Unified Atomic Company Initialization inside the SAME transaction
+      const initialization = await this.companyInitialization.initializeLegalEntityInTx(tx, {
         tenantId: context.tenantId,
         legalEntityId: entity.id,
         actorId: context.userId,
         currency: entity.functionalCurrency || 'SAR',
+        timezone: entity.timezone || 'Asia/Riyadh',
+        fiscalYearStartMonth: dto.fiscalYearStartMonth ?? 1,
+        fiscalYearStartDay: dto.fiscalYearStartDay ?? 1,
+        initializeFiscalYear: dto.initializeFiscalYear !== false,
+        createDefaultBranch: dto.createDefaultBranch !== false,
+        createDefaultWarehouse: dto.createDefaultWarehouse !== false,
+        defaultBranchBusinessType: dto.defaultBranchBusinessType ?? BusinessType.RESTAURANT,
+        idempotencyKey: effectiveIdempKey,
       });
 
-      await this.auditService.log({
-        tenantId: context.tenantId,
-        actorId: context.userId,
-        action: 'LEGAL_ENTITY_CREATED',
-        entityType: 'legal_entity',
-        entityId: entity.id,
-        afterState: { ...dto, provisioning },
-      }, tx);
+      const [refreshedEntity] = await tx
+        .select()
+        .from(legalEntities)
+        .where(eq(legalEntities.id, entity.id))
+        .limit(1);
 
-      return { ...entity, provisioning };
+      await this.auditService.log(
+        {
+          tenantId: context.tenantId,
+          actorId: context.userId,
+          action: 'LEGAL_ENTITY_CREATED',
+          entityType: 'legal_entity',
+          entityId: entity.id,
+          afterState: { ...dto, initialization },
+        },
+        tx,
+      );
+
+      return {
+        ...(refreshedEntity ?? entity),
+        provisioning: initialization.coa,
+        initialization,
+        idempotentHit: false,
+      };
     });
+  }
+
+  async initializeLegalEntity(
+    context: TenantContext,
+    legalEntityId: string,
+    opts?: {
+      fiscalYearStartMonth?: number;
+      fiscalYearStartDay?: number;
+      initializeFiscalYear?: boolean;
+      createDefaultBranch?: boolean;
+      createDefaultWarehouse?: boolean;
+      idempotencyKey?: string;
+    },
+  ) {
+    return await this.companyInitialization.initializeLegalEntity(context, legalEntityId, opts);
   }
 
   /**
@@ -553,7 +665,18 @@ export class TenantService implements OnModuleInit {
    * Adds an operational branch under a specific legal entity
    */
   async createBranch(context: TenantContext, dto: CreateBranchRequest) {
+    this.companyInitialization.assertLegalEntityAdminScope(context, dto.legalEntityId);
+
     return await this.dbService.withTenantContext(context, async (tx) => {
+      // Verify legalEntityId belongs to current tenant (prevent cross-tenant FK linkage)
+      const [ownerEntity] = await tx
+        .select({ id: legalEntities.id })
+        .from(legalEntities)
+        .where(and(eq(legalEntities.tenantId, context.tenantId), eq(legalEntities.id, dto.legalEntityId)))
+        .limit(1);
+      if (!ownerEntity) {
+        throw new ForbiddenException('المنشأة القانونية المحددة غير موجودة أو لا تنتمي لهذا المستأجر');
+      }
       // Enforce Subscription maxBranches limit with row lock
       const [sub] = await tx
         .select()
@@ -1629,11 +1752,11 @@ export class TenantService implements OnModuleInit {
 
       const [apStats] = await tx
         .select({
-          unpaidCount: sql<number>`count(*) filter (where ${supplierInvoices.status} in ('APPROVED', 'PARTIALLY_PAID'))::int`,
-          unpaidTotal: sql<string>`coalesce(sum(${supplierInvoices.grandTotal} - ${supplierInvoices.paidAmount}) filter (where ${supplierInvoices.status} in ('APPROVED', 'PARTIALLY_PAID')), 0)::text`,
+          unpaidCount: sql<number>`count(*) filter (where ${apInvoices.status} in ('POSTED', 'PARTIALLY_PAID'))::int`,
+          unpaidTotal: sql<string>`coalesce(sum(${apInvoices.remainingAmount}) filter (where ${apInvoices.status} in ('POSTED', 'PARTIALLY_PAID')), 0)::text`,
         })
-        .from(supplierInvoices)
-        .where(eq(supplierInvoices.tenantId, context.tenantId));
+        .from(apInvoices)
+        .where(eq(apInvoices.tenantId, context.tenantId));
 
       const [invStats] = await tx
         .select({

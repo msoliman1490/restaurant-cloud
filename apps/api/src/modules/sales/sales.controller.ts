@@ -201,7 +201,7 @@ export class SalesController {
       context,
       id,
       dto.reason,
-      dto.approvedBy || context.userId,
+      context.userId,
       dto.restockInventory,
     );
     return { success: true, data };
@@ -220,7 +220,7 @@ export class SalesController {
     const data = await this.salesService.refundSalesOrder(context, id, {
       refundAmount: dto.refundAmount,
       reason: dto.reason,
-      approvedBy: dto.approvedBy || context.userId,
+      approvedBy: context.userId,
       paymentMethod: dto.refundMethod,
       refundMethod: dto.refundMethod,
       restockInventory: dto.restockInventory,

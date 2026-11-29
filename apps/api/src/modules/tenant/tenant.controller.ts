@@ -7,6 +7,7 @@ import {
   Param,
   Query,
   Body,
+  Headers,
   UseGuards,
   ValidationPipe,
 } from '@nestjs/common';
@@ -16,6 +17,7 @@ import { TenantContextGuard } from '../../common/guards/tenant-context.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { OptionalLegalEntityIdPipe } from '../../common/pipes/legal-entity-id.pipe';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
+import { RequireIdempotencyKey } from '../../common/decorators/require-idempotency.decorator';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import {
   CreateTenantRequestSchema,
@@ -36,11 +38,13 @@ import {
   DeactivateIndustryPackRequestSchema,
 } from '@restaurant-cloud/shared-contracts';
 import { TenantContext } from '@restaurant-cloud/domain-kernel';
+import { Public } from '../../common/decorators/public.decorator';
 
 @Controller('api/v1')
 export class TenantController {
   constructor(private readonly tenantService: TenantService) {}
 
+  @Public()
   @Post('tenants/onboard')
   async onboard(@Body() body: unknown) {
     const validatedDto = CreateTenantRequestSchema.parse(body);
@@ -116,12 +120,50 @@ export class TenantController {
   @Post('legal-entities')
   @UseGuards(TenantContextGuard, PermissionsGuard)
   @RequirePermissions('legal_entity.create')
+  @RequireIdempotencyKey()
   async createLegalEntity(
     @CurrentContext() context: TenantContext,
-    @Body() body: unknown
+    @Body() body: unknown,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     const validatedDto = CreateLegalEntityRequestSchema.parse(body);
-    const data = await this.tenantService.createLegalEntity(context, validatedDto);
+    const data = await this.tenantService.createLegalEntity(
+      context,
+      validatedDto,
+      idempotencyKey || undefined,
+    );
+    return {
+      success: true,
+      data,
+    };
+  }
+
+  @Post('legal-entities/:id/initialize')
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('legal_entity.update')
+  @RequireIdempotencyKey()
+  async initializeLegalEntity(
+    @CurrentContext() context: TenantContext,
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    const validated = z
+      .object({
+        fiscalYearStartMonth: z.number().int().min(1).max(12).optional(),
+        fiscalYearStartDay: z.number().int().min(1).max(28).optional(),
+        initializeFiscalYear: z.boolean().optional(),
+        createDefaultBranch: z.boolean().optional(),
+        createDefaultWarehouse: z.boolean().optional(),
+        idempotencyKey: z.string().min(3).max(255).optional(),
+      })
+      .optional()
+      .default({})
+      .parse(body);
+    const data = await this.tenantService.initializeLegalEntity(context, id, {
+      ...validated,
+      idempotencyKey: validated.idempotencyKey || idempotencyKey || undefined,
+    });
     return {
       success: true,
       data,

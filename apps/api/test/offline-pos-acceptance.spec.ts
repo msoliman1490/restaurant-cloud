@@ -27,6 +27,7 @@ import {
   warehouses,
   offlineQuotaLeases,
   accountMappings,
+  chartOfAccounts,
 } from '@restaurant-cloud/database';
 import {
   getOrCreateDeviceEpoch,
@@ -178,88 +179,28 @@ describe(
         scopes: ['*'],
       };
 
-      const currentYear = new Date().getFullYear();
-      await accountingService.createFiscalPeriod(sysCtx, {
-        legalEntityId,
-        periodName: `FY-${currentYear}`,
-        startDate: `${currentYear}-01-01T00:00:00.000Z`,
-        endDate: `${currentYear}-12-31T23:59:59.000Z`,
-      });
-
-      const salesAcc = await accountingService.createAccount(sysCtx, {
-        legalEntityId,
-        accountCode: '411000',
-        name: 'إيراد المبيعات',
-        accountType: AccountType.REVENUE,
-        normalBalance: NormalBalance.CREDIT,
-        isPostable: true,
-      });
-      const vatAcc = await accountingService.createAccount(sysCtx, {
-        legalEntityId,
-        accountCode: '211200',
-        name: 'ضريبة القيمة المضافة مخرجات',
-        accountType: AccountType.LIABILITY,
-        normalBalance: NormalBalance.CREDIT,
-        isPostable: true,
-      });
-      const cogsAcc = await accountingService.createAccount(sysCtx, {
-        legalEntityId,
-        accountCode: '511000',
-        name: 'تكلفة المبيعات',
-        accountType: AccountType.COGS,
-        normalBalance: NormalBalance.DEBIT,
-        isPostable: true,
-      });
-      const invAcc = await accountingService.createAccount(sysCtx, {
-        legalEntityId,
-        accountCode: '112000',
-        name: 'المخزون',
-        accountType: AccountType.ASSET,
-        normalBalance: NormalBalance.DEBIT,
-        isPostable: true,
-      });
-      const vaultAcc = await accountingService.createAccount(sysCtx, {
-        legalEntityId,
-        accountCode: '111100',
-        name: 'الصندوق',
-        accountType: AccountType.ASSET,
-        normalBalance: NormalBalance.DEBIT,
-        isPostable: true,
-      });
-      const madaAcc = await accountingService.createAccount(sysCtx, {
-        legalEntityId,
-        accountCode: '111300',
-        name: 'وسيط مدى',
-        accountType: AccountType.ASSET,
-        normalBalance: NormalBalance.DEBIT,
-        isPostable: true,
-      });
-
-      await dbService.withTenantContext(sysCtx, async (tx) => {
-        for (const m of [
-          { mappingKey: DefaultAccountMappingKey.SALES, accountId: salesAcc.id },
-          { mappingKey: DefaultAccountMappingKey.VAT_OUTPUT, accountId: vatAcc.id },
-          { mappingKey: DefaultAccountMappingKey.COGS, accountId: cogsAcc.id },
-          { mappingKey: DefaultAccountMappingKey.INVENTORY, accountId: invAcc.id },
-          { mappingKey: DefaultAccountMappingKey.CASH_VAULT, accountId: vaultAcc.id },
-          { mappingKey: DefaultAccountMappingKey.MADA_CLEARING, accountId: madaAcc.id },
-          { mappingKey: DefaultAccountMappingKey.CARD_CLEARING, accountId: madaAcc.id },
-        ]) {
-          await tx.insert(accountMappings).values({
-            tenantId,
-            legalEntityId,
-            mappingKey: m.mappingKey,
-            accountId: m.accountId,
-          });
-        }
-      });
+      // Reuse auto-provisioned fiscal periods, COA (47 accounts), and account mappings (33 keys) from CompanyInitializationService
+      const [vaultAcc] = await dbService.withTenantContext(sysCtx, async (tx) =>
+        tx
+          .select()
+          .from(chartOfAccounts)
+          .where(
+            and(
+              eq(chartOfAccounts.tenantId, tenantId),
+              eq(chartOfAccounts.legalEntityId, legalEntityId),
+              eq(chartOfAccounts.accountCode, '111100'),
+            ),
+          )
+          .limit(1),
+      );
+      expect(vaultAcc, 'Auto-provisioned 111100 Cash Vault account must exist').toBeDefined();
 
       const vault = await financialResourcesService.createCashVault(sysCtx, {
         legalEntityId,
         branchId,
         code: `VLT-ACC-${Date.now().toString().slice(-4)}`,
         nameAr: 'خزينة القبول',
-        accountId: vaultAcc.id,
+        accountId: vaultAcc!.id,
       });
       vaultId = vault.id;
 

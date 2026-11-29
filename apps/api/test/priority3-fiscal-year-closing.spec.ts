@@ -146,6 +146,7 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
     const leBRes = await apiCall('/legal-entities', {
       method: 'POST',
       token: adminToken,
+      headers: { 'Idempotency-Key': `p3-leb-${uniqueSuffix}` },
       body: {
         legalName: `P3 Legal B ${uniqueSuffix}`,
         vatNumber: '310888999200003',
@@ -306,38 +307,37 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
     expect(loginLim.status, JSON.stringify(loginLim.body)).toBe(201);
     restrictedToken = loginLim.body.data.token;
 
-    // 4. Create FY2026 with 12 monthly periods for BOTH Entity A and Entity B
-    const fyARes = await apiCall('/accounting/fiscal-years', {
-      method: 'POST',
-      token: adminToken,
-      body: {
-        legalEntityId: entityAId,
-        yearCode: 'FY2026',
-        yearName: 'السنة المالية 2026 - الشركة أ',
-        startDate: '2026-01-01T00:00:00.000Z',
-        endDate: '2026-12-31T23:59:59.999Z',
-        generateMonthlyPeriods: true,
-      },
-    });
-    expect(fyARes.status, JSON.stringify(fyARes.body)).toBe(201);
-    fy2026AId = fyARes.body.data.fiscalYear.id;
-    fy2026APeriods = fyARes.body.data.periods;
-    expect(fy2026APeriods.length).toBe(12);
+    // 4. Reuse FY2026 + 12 monthly periods automatically initialized by CompanyInitializationService for Entity A & Entity B
+    await withTenantContext({ tenantId, userId: adminUserId, scopes: ['*'] } as any, async (tx) => {
+      const [fyA] = await tx
+        .select()
+        .from(fiscalYears)
+        .where(and(eq(fiscalYears.tenantId, tenantId), eq(fiscalYears.legalEntityId, entityAId), eq(fiscalYears.yearCode, 'FY2026')))
+        .limit(1);
+      expect(fyA, 'CompanyInitializationService must have initialized FY2026 for Entity A').toBeDefined();
+      fy2026AId = fyA!.id;
 
-    const fyBRes = await apiCall('/accounting/fiscal-years', {
-      method: 'POST',
-      token: adminToken,
-      body: {
-        legalEntityId: entityBId,
-        yearCode: 'FY2026',
-        yearName: 'السنة المالية 2026 - الشركة ب',
-        startDate: '2026-01-01T00:00:00.000Z',
-        endDate: '2026-12-31T23:59:59.999Z',
-        generateMonthlyPeriods: true,
-      },
+      const periodsA = await tx
+        .select()
+        .from(fiscalPeriods)
+        .where(and(eq(fiscalPeriods.tenantId, tenantId), eq(fiscalPeriods.fiscalYearId, fy2026AId)));
+      periodsA.sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
+      fy2026APeriods = periodsA.map((p) => ({
+        id: p.id,
+        periodName: p.periodName,
+        startDate: p.startDate.toISOString(),
+        endDate: p.endDate.toISOString(),
+      }));
+      expect(fy2026APeriods.length).toBe(12);
+
+      const [fyB] = await tx
+        .select()
+        .from(fiscalYears)
+        .where(and(eq(fiscalYears.tenantId, tenantId), eq(fiscalYears.legalEntityId, entityBId), eq(fiscalYears.yearCode, 'FY2026')))
+        .limit(1);
+      expect(fyB, 'CompanyInitializationService must have initialized FY2026 for Entity B').toBeDefined();
+      fy2026BId = fyB!.id;
     });
-    expect(fyBRes.status, JSON.stringify(fyBRes.body)).toBe(201);
-    fy2026BId = fyBRes.body.data.fiscalYear.id;
 
     // 5. Post balanced accounting entries in FY2026 for Entity A that match AR(500), AP(200), Inventory(200), Cash(650), VAT(150), Sales(1000), Expense(300)
     // Entry 1 (Jan 2026): Sales Revenue 1000 + VAT Output 150 -> Dr Cash 650, Dr AR 500
@@ -401,7 +401,7 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
       },
     });
     expect(je3.status, JSON.stringify(je3.body)).toBe(201);
-  }, 120000);
+  }, 240000);
 
   afterAll(async () => {
     try {
@@ -410,7 +410,6 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
         await withTenantContext({ tenantId: tId, userId: adminUserId, scopes: ['*'] } as any, async (tx) => {
           await tx.delete(fiscalYearOpeningSnapshots).where(eq(fiscalYearOpeningSnapshots.tenantId, tId));
           await tx.delete(fiscalYearOpeningBalances).where(eq(fiscalYearOpeningBalances.tenantId, tId));
-          await tx.delete(fiscalPeriodClosingLogs).where(eq(fiscalPeriodClosingLogs.tenantId, tId));
           await tx.update(fiscalYears).set({ closingJournalEntryId: null, reopenReversalJournalEntryId: null, previousFiscalYearId: null }).where(eq(fiscalYears.tenantId, tId));
           await tx.delete(fiscalPeriods).where(eq(fiscalPeriods.tenantId, tId));
           await tx.delete(fiscalYears).where(eq(fiscalYears.tenantId, tId));
@@ -427,7 +426,6 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
           await tx.delete(items).where(eq(items.tenantId, tId));
           await tx.delete(unitsOfMeasure).where(eq(unitsOfMeasure.tenantId, tId));
           await tx.delete(categories).where(eq(categories.tenantId, tId));
-          await tx.delete(journalLines).where(eq(journalLines.journalEntryId, journalEntries.id)).catch(() => {});
           const jeIds = await tx.select({ id: journalEntries.id }).from(journalEntries).where(eq(journalEntries.tenantId, tId));
           if (jeIds.length > 0) {
             await tx.delete(journalLines).where(inArray(journalLines.journalEntryId, jeIds.map((j) => j.id)));
@@ -438,9 +436,7 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
           await tx.delete(chartOfAccounts).where(eq(chartOfAccounts.tenantId, tId));
           await tx.delete(warehouses).where(eq(warehouses.tenantId, tId));
           await tx.delete(branches).where(eq(branches.tenantId, tId));
-          await tx.delete(legalEntities).where(eq(legalEntities.tenantId, tId));
-          await tx.delete(groups).where(eq(groups.tenantId, tId));
-          await tx.delete(auditLogs).where(eq(auditLogs.tenantId, tId));
+          // Note: audit_logs and fiscal_period_closing_logs are append-only; never DELETE them inside Phase 1 tx.
           await tx.delete(onboardingProgress).where(eq(onboardingProgress.tenantId, tId));
           await tx.delete(pdplConsents).where(eq(pdplConsents.tenantId, tId));
           await tx.delete(tenantIndustryPacks).where(eq(tenantIndustryPacks.tenantId, tId));
@@ -455,8 +451,11 @@ describe('Priority 3 — Fiscal Year Closing, Continuous-GL Opening Balances & R
             await tx.delete(rolePermissions).where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
           }
           await tx.delete(roles).where(eq(roles.tenantId, tId));
-          await tx.delete(tenants).where(eq(tenants.id, tId));
         });
+        // Phase 2: Best-effort isolated parent-shell deletes
+        try { await db.delete(legalEntities).where(eq(legalEntities.tenantId, tId)); } catch {}
+        try { await db.delete(groups).where(eq(groups.tenantId, tId)); } catch {}
+        try { await db.delete(tenants).where(eq(tenants.id, tId)); } catch {}
       }
       if (createdUserIds.length > 0) {
         await db.delete(users).where(inArray(users.id, createdUserIds));

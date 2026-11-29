@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { inArray } from 'drizzle-orm';
 import * as fs from 'fs';
 import * as path from 'path';
+import { cleanupTestTenants } from './helpers/cleanup-test-tenant';
 import {
   createDatabaseClient,
   DatabaseInstance,
@@ -41,6 +42,7 @@ function loadDbUrl(): string {
 describe('Unified Business Partners (Customers & Suppliers) + 0033 Performance Indexes (Staging DB)', () => {
   let db: DatabaseInstance;
   let sqlClient: postgres.Sql;
+  let withTenantContext: ReturnType<typeof createDatabaseClient>['withTenantContext'];
 
   const createdTenantIds: string[] = [];
   const createdUserIds: string[] = [];
@@ -72,6 +74,7 @@ describe('Unified Business Partners (Customers & Suppliers) + 0033 Performance I
     const client = createDatabaseClient({ connectionString: loadDbUrl(), maxConnections: 5 });
     db = client.db;
     sqlClient = client.sqlClient;
+    withTenantContext = client.withTenantContext;
 
     const t1 = await apiCall('/tenants/onboard', {
       method: 'POST',
@@ -98,44 +101,22 @@ describe('Unified Business Partners (Customers & Suppliers) + 0033 Performance I
     token2 = t2.body.data.token;
     createdTenantIds.push(t2.body.data.tenant.id);
     createdUserIds.push(t2.body.data.user.id);
-  }, 60000);
+  }, 120000);
 
   afterAll(async () => {
-    if (db) {
-      try {
-        if (createdTenantIds.length > 0) {
-          await db.delete(partnerRoles).where(inArray(partnerRoles.tenantId, createdTenantIds));
-          await db.delete(businessPartners).where(inArray(businessPartners.tenantId, createdTenantIds));
-          await db.delete(pdplConsents).where(inArray(pdplConsents.tenantId, createdTenantIds));
-          await db.delete(onboardingProgress).where(inArray(onboardingProgress.tenantId, createdTenantIds));
-          await db.delete(tenantIndustryPacks).where(inArray(tenantIndustryPacks.tenantId, createdTenantIds));
-          await db.delete(tenantSubscriptions).where(inArray(tenantSubscriptions.tenantId, createdTenantIds));
-          await db.delete(auditLogs).where(inArray(auditLogs.tenantId, createdTenantIds));
-          await db.delete(warehouses).where(inArray(warehouses.tenantId, createdTenantIds));
-          await db.delete(branches).where(inArray(branches.tenantId, createdTenantIds));
-          await db.delete(legalEntities).where(inArray(legalEntities.tenantId, createdTenantIds));
-          await db.delete(groups).where(inArray(groups.tenantId, createdTenantIds));
-          const memberships = await db.select({ id: userMemberships.id }).from(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-          if (memberships.length > 0) {
-            await db.delete(membershipScopes).where(inArray(membershipScopes.membershipId, memberships.map((m) => m.id)));
-          }
-          await db.delete(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-          const tenantRoles = await db.select({ id: roles.id }).from(roles).where(inArray(roles.tenantId, createdTenantIds));
-          if (tenantRoles.length > 0) {
-            await db.delete(rolePermissions).where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
-          }
-          await db.delete(roles).where(inArray(roles.tenantId, createdTenantIds));
-          await db.delete(tenants).where(inArray(tenants.id, createdTenantIds));
-        }
-        if (createdUserIds.length > 0) {
-          await db.delete(users).where(inArray(users.id, createdUserIds));
-        }
-      } catch {
-        // Best-effort cleanup
-      }
+    if (db && withTenantContext && createdTenantIds.length > 0) {
+      await cleanupTestTenants({
+        db,
+        withTenantContext,
+        tenants: createdTenantIds.map((tId, i) => ({
+          tenantId: tId,
+          userId: createdUserIds[i] ?? createdUserIds[0] ?? '',
+        })),
+        userIds: createdUserIds,
+      });
     }
     if (sqlClient) await sqlClient.end();
-  }, 30000);
+  }, 60000);
 
   it('creates Customer, rejects duplicate VAT, activates VENDOR role on same partner, paginates & enforces RLS', async () => {
     const createCust = await apiCall('/partners', {

@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { DatabaseService } from '../../database/database.service';
+import { invalidateTenantCache } from '../../common/guards/tenant-context.guard';
 import {
   tenants,
   userMemberships,
@@ -523,6 +524,16 @@ export class SaasService {
         .set({ autoRenew, updatedAt: new Date() })
         .where(eq(tenantSubscriptions.tenantId, context.tenantId))
         .returning();
+
+      await tx.insert(auditLogs).values({
+        tenantId: context.tenantId,
+        actorId: context.userId,
+        action: 'SAAS_AUTO_RENEW_UPDATED',
+        entityType: 'tenant_subscription',
+        entityId: context.tenantId,
+        afterState: JSON.stringify({ autoRenew }),
+      });
+
       return updated;
     });
   }
@@ -771,6 +782,7 @@ export class SaasService {
           .update(tenants)
           .set({ status: 'SUSPENDED' })
           .where(eq(tenants.id, tenantId));
+        invalidateTenantCache(tenantId);
       } else if (
         dto.status === SubscriptionStatus.ACTIVE ||
         dto.status === SubscriptionStatus.REACTIVATED ||
@@ -780,6 +792,7 @@ export class SaasService {
           .update(tenants)
           .set({ status: 'ACTIVE' })
           .where(eq(tenants.id, tenantId));
+        invalidateTenantCache(tenantId);
       }
 
       await tx.insert(auditLogs).values({

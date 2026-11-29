@@ -728,11 +728,19 @@ export class AccountingController {
   async getLedger(
     @CurrentContext() context: TenantContext,
     @Query('legalEntityId', RequiredLegalEntityIdPipe) legalEntityId: string,
-    @Query('accountId') accountId?: string
+    @Query('accountId') accountId?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('branchId') branchId?: string,
+    @Query('costCenterId') costCenterId?: string
   ) {
     const data = await this.accountingService.getGeneralLedger(context, {
       legalEntityId,
       accountId,
+      startDate,
+      endDate,
+      branchId,
+      costCenterId,
     });
     return { success: true, data };
   }
@@ -741,9 +749,20 @@ export class AccountingController {
   @RequirePermissions('accounting.read')
   async getTrialBalance(
     @CurrentContext() context: TenantContext,
-    @Query('legalEntityId', RequiredLegalEntityIdPipe) legalEntityId: string
+    @Query('legalEntityId', RequiredLegalEntityIdPipe) legalEntityId: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('asOfDate') asOfDate?: string,
+    @Query('branchId') branchId?: string,
+    @Query('costCenterId') costCenterId?: string
   ) {
-    const data = await this.accountingService.getTrialBalance(context, legalEntityId);
+    const data = await this.accountingService.getTrialBalance(context, legalEntityId, {
+      startDate,
+      endDate,
+      asOfDate,
+      branchId,
+      costCenterId,
+    });
     return { success: true, data };
   }
 

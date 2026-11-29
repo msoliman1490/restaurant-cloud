@@ -23,9 +23,10 @@ import { eq, and, sql } from 'drizzle-orm';
 export interface UserScopeRecord {
   id: string;
   membershipId: string;
-  scopeType: 'GLOBAL' | 'TENANT' | 'LEGAL_ENTITY' | 'BRANCH' | string;
+  scopeType: 'GLOBAL' | 'TENANT' | 'LEGAL_ENTITY' | 'BRANCH' | 'WAREHOUSE' | string;
   scopeId?: string | null;
   scopeEntityId?: string | null;
+  accessMode?: 'ALLOW' | 'DENY' | string | null;
 }
 
 export type StandardOperationAction =
@@ -51,14 +52,19 @@ export class OperationsFrameworkService {
   ) {}
 
   /**
-   * Verify User Scoping (Global / Legal Entity / Branch)
-   * Rule: If user is not superadmin and has empty scopes, access is strictly rejected.
-   * Absence of branch scope NEVER grants accidental access to all branches.
+   * Verify User Scoping (Global / Legal Entity / Branch / Warehouse) — Fail-Closed (Phase 5.2)
+   * Rules:
+   * 1. Explicit DENY records ALWAYS override ALLOW records.
+   * 2. Absence of scope NEVER grants accidental access.
+   * 3. A BRANCH scope NEVER grants access to company/legal-entity-only operations (no `|| s.scopeType === 'BRANCH'` bypass).
+   * 4. When both legalEntityId and branchId are passed, a user with matching LEGAL_ENTITY or matching BRANCH scope
+   *    is allowed (callers validating hierarchy should also use `verifyEntityHierarchyScope` / `verifyWarehouseScope`).
+   * 5. Empty target fails closed for non-GLOBAL/TENANT users.
    */
   verifyScope(
     context: TenantContext,
     userScopes: UserScopeRecord[] | undefined,
-    target: { legalEntityId?: string; branchId?: string }
+    target: { legalEntityId?: string; branchId?: string; warehouseId?: string }
   ): void {
     // 1. Superadmin wildcard bypass
     if (context.scopes && context.scopes.includes('*')) {
@@ -72,41 +78,175 @@ export class OperationsFrameworkService {
       );
     }
 
-    // 3. Global / Tenant scope allows all branches & entities within this tenant
-    const hasGlobal = userScopes.some(
+    const getTargetScopeId = (s: UserScopeRecord) => s.scopeEntityId || s.scopeId;
+    const denyScopes = userScopes.filter((s) => (s.accessMode ?? 'ALLOW').toUpperCase() === 'DENY');
+    const allowScopes = userScopes.filter((s) => (s.accessMode ?? 'ALLOW').toUpperCase() !== 'DENY');
+
+    // 3. Explicit DENY evaluation (fail-closed: DENY always wins)
+    if (denyScopes.length > 0) {
+      const deniedGlobal = denyScopes.some(
+        (s) => s.scopeType === 'GLOBAL' || s.scopeType === 'TENANT'
+      );
+      if (deniedGlobal) {
+        throw new ForbiddenException('تم حظر الوصول على مستوى المستأجر بموجب سياسة النطاق (DENY).');
+      }
+      if (
+        target.legalEntityId &&
+        denyScopes.some((s) => s.scopeType === 'LEGAL_ENTITY' && getTargetScopeId(s) === target.legalEntityId)
+      ) {
+        throw new ForbiddenException(
+          `تم حظر الوصول للشركة القانونية (${target.legalEntityId}) بموجب سياسة النطاق (DENY).`
+        );
+      }
+      if (
+        target.branchId &&
+        denyScopes.some((s) => s.scopeType === 'BRANCH' && getTargetScopeId(s) === target.branchId)
+      ) {
+        throw new ForbiddenException(
+          `تم حظر الوصول للفرع (${target.branchId}) بموجب سياسة النطاق (DENY).`
+        );
+      }
+      if (
+        target.warehouseId &&
+        denyScopes.some((s) => s.scopeType === 'WAREHOUSE' && getTargetScopeId(s) === target.warehouseId)
+      ) {
+        throw new ForbiddenException(
+          `تم حظر الوصول للمستودع (${target.warehouseId}) بموجب سياسة النطاق (DENY).`
+        );
+      }
+    }
+
+    // 4. Global / Tenant ALLOW scope grants all branches & entities within this tenant
+    const hasGlobal = allowScopes.some(
       (s) => s.scopeType === 'GLOBAL' || s.scopeType === 'TENANT'
     );
     if (hasGlobal) {
       return;
     }
 
-    const getTargetScopeId = (s: UserScopeRecord) => s.scopeEntityId || s.scopeId;
-
-    // 4. Branch Scoping Check
-    if (target.branchId) {
-      const allowedBranch = userScopes.some(
-        (s) => s.scopeType === 'BRANCH' && getTargetScopeId(s) === target.branchId
+    // 5. Fail closed when target specifies no resource boundary at all
+    if (!target.legalEntityId && !target.branchId && !target.warehouseId) {
+      throw new ForbiddenException(
+        'هذه العملية تتطلب صلاحية على مستوى المستأجر (TENANT) أو تحديد نطاق الشركة/الفرع.'
       );
-      if (!allowedBranch) {
-        throw new ForbiddenException(
-          `العملية خارج نطاق الفرع المصرح لك بالوصول إليه (${target.branchId}).`
-        );
-      }
     }
 
-    // 5. Legal Entity Scoping Check
-    if (target.legalEntityId) {
-      const allowedEntity = userScopes.some(
-        (s) =>
-          (s.scopeType === 'LEGAL_ENTITY' && getTargetScopeId(s) === target.legalEntityId) ||
-          s.scopeType === 'BRANCH'
+    const hasEntityAllow =
+      !!target.legalEntityId &&
+      allowScopes.some(
+        (s) => s.scopeType === 'LEGAL_ENTITY' && getTargetScopeId(s) === target.legalEntityId
       );
-      if (!allowedEntity) {
+    const hasBranchAllow =
+      !!target.branchId &&
+      allowScopes.some(
+        (s) => s.scopeType === 'BRANCH' && getTargetScopeId(s) === target.branchId
+      );
+    const hasWarehouseAllow =
+      !!target.warehouseId &&
+      allowScopes.some(
+        (s) => s.scopeType === 'WAREHOUSE' && getTargetScopeId(s) === target.warehouseId
+      );
+
+    // 6. Warehouse-targeted check
+    if (target.warehouseId) {
+      if (hasWarehouseAllow || hasBranchAllow || hasEntityAllow) {
+        return;
+      }
+      throw new ForbiddenException(
+        `العملية خارج نطاق المستودع المصرح لك بالوصول إليه (${target.warehouseId}).`
+      );
+    }
+
+    // 7. Branch-targeted check (authorized by matching BRANCH scope OR matching LEGAL_ENTITY scope)
+    if (target.branchId) {
+      if (hasBranchAllow || hasEntityAllow) {
+        return;
+      }
+      throw new ForbiddenException(
+        `العملية خارج نطاق الفرع المصرح لك بالوصول إليه (${target.branchId}).`
+      );
+    }
+
+    // 8. Legal-Entity-only check (strictly requires matching LEGAL_ENTITY scope — BRANCH scope NEVER bypasses)
+    if (target.legalEntityId) {
+      if (!hasEntityAllow) {
         throw new ForbiddenException(
           `العملية خارج نطاق الشركة القانونية المصرح لك بالوصول إليها (${target.legalEntityId}).`
         );
       }
     }
+  }
+
+  /**
+   * Verifies DB hierarchy ownership (branch belongs to legalEntity, warehouse belongs to legalEntity/branch)
+   * AND enforces fail-closed user scope authorization.
+   */
+  async verifyWarehouseScope(
+    tx: any,
+    context: TenantContext,
+    warehouseId: string,
+    expectedLegalEntityId?: string
+  ): Promise<{ id: string; legalEntityId: string | null; branchId: string | null }> {
+    const [wh] = await tx
+      .select({
+        id: warehouses.id,
+        legalEntityId: warehouses.legalEntityId,
+        branchId: warehouses.branchId,
+      })
+      .from(warehouses)
+      .where(and(eq(warehouses.tenantId, context.tenantId), eq(warehouses.id, warehouseId)))
+      .limit(1);
+
+    if (!wh) {
+      throw new NotFoundException(`المستودع غير موجود أو خارج نطاق المستأجر (${warehouseId}).`);
+    }
+
+    if (expectedLegalEntityId && wh.legalEntityId && wh.legalEntityId !== expectedLegalEntityId) {
+      throw new ForbiddenException(
+        `المستودع (${warehouseId}) لا يتبع الشركة القانونية المحددة (${expectedLegalEntityId}).`
+      );
+    }
+
+    this.verifyScope(context, context.userScopes as UserScopeRecord[] | undefined, {
+      legalEntityId: wh.legalEntityId ?? expectedLegalEntityId ?? undefined,
+      branchId: wh.branchId ?? undefined,
+      warehouseId: wh.id,
+    });
+
+    return wh;
+  }
+
+  /**
+   * Verifies that a branch belongs to the specified legalEntityId within the current tenant
+   * AND enforces fail-closed user scope authorization.
+   */
+  async verifyBranchEntityScope(
+    tx: any,
+    context: TenantContext,
+    legalEntityId: string,
+    branchId?: string | null
+  ): Promise<void> {
+    if (branchId) {
+      const [br] = await tx
+        .select({ id: branches.id, legalEntityId: branches.legalEntityId })
+        .from(branches)
+        .where(and(eq(branches.tenantId, context.tenantId), eq(branches.id, branchId)))
+        .limit(1);
+
+      if (!br) {
+        throw new NotFoundException(`الفرع غير موجود أو خارج نطاق المستأجر (${branchId}).`);
+      }
+      if (br.legalEntityId !== legalEntityId) {
+        throw new ForbiddenException(
+          `الفرع (${branchId}) لا يتبع الشركة القانونية المحددة (${legalEntityId}).`
+        );
+      }
+    }
+
+    this.verifyScope(context, context.userScopes as UserScopeRecord[] | undefined, {
+      legalEntityId,
+      branchId: branchId ?? undefined,
+    });
   }
 
   /**

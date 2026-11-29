@@ -1,4 +1,5 @@
 import { pgTable, uuid, varchar, timestamp, text, boolean, integer, jsonb, uniqueIndex, index, primaryKey } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import {
   TenantStatus,
   DeploymentMode,
@@ -7,6 +8,7 @@ import {
   IndustryPackStatus,
   SubscriptionPlanCode,
   SubscriptionStatus,
+  CompanyInitializationStatus,
 } from '@restaurant-cloud/domain-kernel';
 
 export const tenants = pgTable('tenants', {
@@ -56,11 +58,26 @@ export const legalEntities = pgTable(
     city: varchar('city', { length: 120 }),
     shortAddress: varchar('short_address', { length: 16 }),
     country: varchar('country', { length: 100 }).default('المملكة العربية السعودية'),
+    // Phase 4B — Configurable Fiscal Year Start & Initialization Status Metadata
+    fiscalYearStartMonth: integer('fiscal_year_start_month').notNull().default(1),
+    fiscalYearStartDay: integer('fiscal_year_start_day').notNull().default(1),
+    initializationStatus: varchar('initialization_status', { length: 30 })
+      .notNull()
+      .default(CompanyInitializationStatus.NOT_INITIALIZED),
+    initializedAt: timestamp('initialized_at', { withTimezone: true }),
+    initializationLastAttemptAt: timestamp('initialization_last_attempt_at', { withTimezone: true }),
+    initializationError: text('initialization_error'),
+    initializationVersion: integer('initialization_version').notNull().default(1),
+    initializedBy: uuid('initialized_by'),
+    initializationIdempotencyKey: varchar('initialization_idempotency_key', { length: 255 }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index('idx_legal_entities_tenant_id').on(table.tenantId),
     uniqueIndex('idx_legal_entities_tenant_vat').on(table.tenantId, table.vatNumber),
+    uniqueIndex('uq_legal_entities_init_idemp')
+      .on(table.tenantId, table.initializationIdempotencyKey)
+      .where(sql`${table.initializationIdempotencyKey} IS NOT NULL`),
   ]
 );
 
@@ -358,5 +375,34 @@ export const whatsappTemplates = pgTable(
       table.languageCode
     ),
     index('idx_whatsapp_templates_tenant_id').on(table.tenantId),
+  ]
+);
+
+// Immutable Controlled Legacy Remediation Audit History (Phase 4C)
+export const companyRemediationLogs = pgTable(
+  'company_remediation_logs',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tenantId: uuid('tenant_id').notNull().references(() => tenants.id),
+    legalEntityId: uuid('legal_entity_id').notNull().references(() => legalEntities.id),
+    actorId: uuid('actor_id').notNull(),
+    action: varchar('action', { length: 80 }).notNull(),
+    remediationType: varchar('remediation_type', { length: 60 }).notNull(),
+    previewHash: varchar('preview_hash', { length: 128 }).notNull(),
+    beforeState: jsonb('before_state').$type<Record<string, any>>().notNull().default({}),
+    proposedState: jsonb('proposed_state').$type<Record<string, any>>().notNull().default({}),
+    appliedState: jsonb('applied_state').$type<Record<string, any>>().notNull().default({}),
+    idempotencyKey: varchar('idempotency_key', { length: 255 }),
+    status: varchar('status', { length: 30 }).notNull().default('EXECUTED'),
+    failureReason: text('failure_reason'),
+    readinessBefore: varchar('readiness_before', { length: 30 }).notNull(),
+    readinessAfter: varchar('readiness_after', { length: 30 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_company_remediation_logs_entity').on(table.tenantId, table.legalEntityId, table.createdAt),
+    uniqueIndex('uq_company_remediation_logs_idemp')
+      .on(table.tenantId, table.legalEntityId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
   ]
 );

@@ -301,7 +301,24 @@ export class HrService {
 
       const updateValues: Record<string, any> = { updatedAt: new Date() };
       if (dto.primaryBranchId !== undefined) updateValues.primaryBranchId = dto.primaryBranchId;
-      if (dto.userId !== undefined) updateValues.userId = dto.userId;
+      if (dto.userId !== undefined) {
+        if (dto.userId) {
+          const [membership] = await tx
+            .select({ id: userMemberships.id })
+            .from(userMemberships)
+            .where(
+              and(
+                eq(userMemberships.tenantId, context.tenantId),
+                eq(userMemberships.userId, dto.userId),
+              ),
+            )
+            .limit(1);
+          if (!membership) {
+            throw new BadRequestException('المستخدم المحدد غير مرتبط بهذه المنشأة');
+          }
+        }
+        updateValues.userId = dto.userId;
+      }
       if (dto.fullNameAr !== undefined) updateValues.fullNameAr = dto.fullNameAr.trim();
       if (dto.fullNameEn !== undefined) updateValues.fullNameEn = dto.fullNameEn?.trim() || null;
       if (dto.nationalId !== undefined) updateValues.nationalId = dto.nationalId?.trim() || null;

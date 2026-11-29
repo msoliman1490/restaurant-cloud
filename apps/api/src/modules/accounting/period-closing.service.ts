@@ -38,7 +38,6 @@ import {
   arInvoices,
   apInvoices,
   partnerBalances,
-  supplierBalances,
   inventoryBalances,
   items,
   legalEntities,
@@ -2189,18 +2188,7 @@ export class PeriodClosingService {
       );
     const arTotal = arRows.reduce((s: number, r: any) => s + parseFloat(r.customerBalance || '0'), 0);
 
-    const apSupRows = await tx
-      .select({
-        supplierId: supplierBalances.supplierId,
-        currentBalance: supplierBalances.currentBalance,
-      })
-      .from(supplierBalances)
-      .where(
-        and(
-          eq(supplierBalances.tenantId, context.tenantId),
-          eq(supplierBalances.legalEntityId, closedFy.legalEntityId),
-        ),
-      );
+    // Authoritative AP balance from partner_balances (unified AP source of truth — avoids double-counting legacy supplier_balances)
     const apPartnerRows = await tx
       .select({
         partnerId: partnerBalances.partnerId,
@@ -2214,9 +2202,7 @@ export class PeriodClosingService {
           eq(partnerBalances.legalEntityId, closedFy.legalEntityId),
         ),
       );
-    const apTotal =
-      apSupRows.reduce((s: number, r: any) => s + parseFloat(r.currentBalance || '0'), 0) +
-      apPartnerRows.reduce((s: number, r: any) => s + parseFloat(r.vendorBalance || '0'), 0);
+    const apTotal = apPartnerRows.reduce((s: number, r: any) => s + parseFloat(r.vendorBalance || '0'), 0);
 
     const invRows = await tx
       .select({
@@ -2260,9 +2246,7 @@ export class PeriodClosingService {
         isBalanced: true,
         payloadJson: {
           totalApBalance: apTotal.toFixed(4),
-          suppliersCount: apSupRows.length,
           partnersCount: apPartnerRows.length,
-          suppliers: apSupRows,
           partners: apPartnerRows,
         },
       },
@@ -2525,14 +2509,10 @@ export class PeriodClosingService {
                 notes: cleanReason,
                 lines: reversedLines,
                 allowClosingForYearId: fy.id,
+                reversalOfId: fy.closingJournalEntryId,
               },
               tx,
             );
-
-            await tx
-              .update(journalEntries)
-              .set({ reversalOfId: fy.closingJournalEntryId })
-              .where(eq(journalEntries.id, reversalEntry.id));
           }
         }
 

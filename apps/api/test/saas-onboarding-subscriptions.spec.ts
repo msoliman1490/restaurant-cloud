@@ -3,6 +3,7 @@ import { createHash, createHmac } from 'crypto';
 import { eq, inArray } from 'drizzle-orm';
 import * as fs from 'fs';
 import * as path from 'path';
+import { cleanupTestTenants } from './helpers/cleanup-test-tenant';
 import {
   createDatabaseClient,
   DatabaseInstance,
@@ -45,6 +46,7 @@ function loadDbUrl(): string {
 describe('SaaS Onboarding, Auth Hardening, Subscriptions & Super Admin (Live API + Staging DB)', () => {
   let db: DatabaseInstance;
   let sqlClient: postgres.Sql;
+  let withTenantContext: ReturnType<typeof createDatabaseClient>['withTenantContext'];
 
   const createdTenantIds: string[] = [];
   const createdUserIds: string[] = [];
@@ -93,78 +95,37 @@ describe('SaaS Onboarding, Auth Hardening, Subscriptions & Super Admin (Live API
     const client = createDatabaseClient({ connectionString: loadDbUrl(), maxConnections: 5 });
     db = client.db;
     sqlClient = client.sqlClient;
+    withTenantContext = client.withTenantContext;
     createdEmails.push(ownerEmail, owner2Email);
   });
 
   afterAll(async () => {
     if (db) {
-      try {
-        if (createdTenantIds.length > 0) {
-          await db.delete(saasPayments).where(inArray(saasPayments.tenantId, createdTenantIds));
-          await db.delete(saasInvoices).where(inArray(saasInvoices.tenantId, createdTenantIds));
-          await db.delete(pdplConsents).where(inArray(pdplConsents.tenantId, createdTenantIds));
-          await db
-            .delete(onboardingProgress)
-            .where(inArray(onboardingProgress.tenantId, createdTenantIds));
-          await db
-            .delete(whatsappTemplates)
-            .where(inArray(whatsappTemplates.tenantId, createdTenantIds));
-          await db
-            .delete(notificationLogs)
-            .where(inArray(notificationLogs.tenantId, createdTenantIds));
-          await db
-            .delete(tenantIndustryPacks)
-            .where(inArray(tenantIndustryPacks.tenantId, createdTenantIds));
-          await db
-            .delete(tenantSubscriptions)
-            .where(inArray(tenantSubscriptions.tenantId, createdTenantIds));
-          await db.delete(auditLogs).where(inArray(auditLogs.tenantId, createdTenantIds));
-          await db.delete(warehouses).where(inArray(warehouses.tenantId, createdTenantIds));
-          await db.delete(branches).where(inArray(branches.tenantId, createdTenantIds));
-          await db.delete(legalEntities).where(inArray(legalEntities.tenantId, createdTenantIds));
-          await db.delete(groups).where(inArray(groups.tenantId, createdTenantIds));
-
-          const memberships = await db
-            .select({ id: userMemberships.id })
-            .from(userMemberships)
-            .where(inArray(userMemberships.tenantId, createdTenantIds));
-          if (memberships.length > 0) {
-            await db
-              .delete(membershipScopes)
-              .where(inArray(membershipScopes.membershipId, memberships.map((m) => m.id)));
-          }
-          await db
-            .delete(userMemberships)
-            .where(inArray(userMemberships.tenantId, createdTenantIds));
-
-          const tenantRoles = await db
-            .select({ id: roles.id })
-            .from(roles)
-            .where(inArray(roles.tenantId, createdTenantIds));
-          if (tenantRoles.length > 0) {
-            await db
-              .delete(rolePermissions)
-              .where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
-          }
-          await db.delete(roles).where(inArray(roles.tenantId, createdTenantIds));
-          await db.delete(tenants).where(inArray(tenants.id, createdTenantIds));
-        }
-        if (createdEmails.length > 0) {
+      if (createdEmails.length > 0) {
+        try {
           await db
             .delete(authVerificationTokens)
             .where(inArray(authVerificationTokens.target, createdEmails));
+        } catch {
+          // Best-effort token cleanup
         }
-        if (createdUserIds.length > 0) {
-          await db.delete(users).where(inArray(users.id, createdUserIds));
-        }
-      } catch {
-        // Best-effort cleanup
+      }
+      if (withTenantContext && createdTenantIds.length > 0) {
+        await cleanupTestTenants({
+          db,
+          withTenantContext,
+          tenants: createdTenantIds.map((tId, i) => ({
+            tenantId: tId,
+            userId: createdUserIds[i] ?? createdUserIds[0] ?? '',
+          })),
+          userIds: createdUserIds,
+        });
       }
     }
     if (sqlClient) {
       await sqlClient.end();
     }
-  });
+  }, 60000);
 
   it('lists public subscription plans and PDPL/E-Commerce policies', async () => {
     const plansRes = await apiCall('/saas/public/plans');
@@ -518,5 +479,5 @@ describe('SaaS Onboarding, Auth Hardening, Subscriptions & Super Admin (Live API
       token: ownerToken,
     });
     expect(deleteTpl.status).toBe(200);
-  });
+  }, 120000);
 });

@@ -25,6 +25,7 @@ import {
   idempotencyKeys,
   documentSequences,
   documentNumberAllocations,
+  fiscalYears,
   fiscalPeriods,
   tenantSubscriptions,
   tenantIndustryPacks,
@@ -38,6 +39,7 @@ import {
   accountMappings,
 } from '@restaurant-cloud/database';
 import type postgres from 'postgres';
+import { cleanupTestTenants } from './helpers/cleanup-test-tenant';
 
 const API_BASE = 'http://127.0.0.1:4000/api/v1';
 
@@ -57,9 +59,9 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
   let sqlClient: postgres.Sql;
   let withTenantContext: ReturnType<typeof createDatabaseClient>['withTenantContext'];
 
-  const createdTenantIds: string[] = [];
+  const createdTenants: Array<{ tenantId: string; userId: string }> = [];
   const createdUserIds: string[] = [];
-  const uniqueSuffix = Date.now().toString(36);
+  const uniqueSuffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 
   let token1 = '';
   let token2 = '';
@@ -117,7 +119,7 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
     t1Entity1Id = t1.body.data.legalEntity.id;
     t1Branch1Id = t1.body.data.branch.id;
     t1WarehouseId = t1.body.data.warehouse.id;
-    createdTenantIds.push(t1Id);
+    createdTenants.push({ tenantId: t1Id, userId: t1UserId });
     createdUserIds.push(t1UserId);
 
     const t2 = await apiCall('/tenants/onboard', {
@@ -131,7 +133,7 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
     expect(t2.status).toBe(201);
     token2 = t2.body.data.token;
     t2EntityId = t2.body.data.legalEntity.id;
-    createdTenantIds.push(t2.body.data.tenant.id);
+    createdTenants.push({ tenantId: t2.body.data.tenant.id, userId: t2.body.data.user.id });
     createdUserIds.push(t2.body.data.user.id);
 
     await withTenantContext({ tenantId: t1Id, userId: t1UserId, scopes: ['*'] } as any, async (tx) => {
@@ -146,25 +148,22 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
       }).returning();
       t1Branch2Id = br2!.id;
 
-      const [fp] = await tx.insert(fiscalPeriods).values({
-        tenantId: t1Id, legalEntityId: t1Entity1Id, periodName: `FY-${new Date().getFullYear()}`, startDate: new Date(`${new Date().getFullYear()}-01-01`), endDate: new Date(`${new Date().getFullYear()}-12-31`), status: 'OPEN',
-      }).returning();
-      t1PeriodId = fp!.id;
+      // Reuse fiscal periods, COA (47 accounts), and account mappings (33 keys) automatically provisioned by CompanyInitializationService
+      const existingPeriods = await tx
+        .select()
+        .from(fiscalPeriods)
+        .where(and(eq(fiscalPeriods.tenantId, t1Id), eq(fiscalPeriods.legalEntityId, t1Entity1Id)));
+      expect(existingPeriods.length).toBeGreaterThanOrEqual(1);
+      t1PeriodId = existingPeriods[0]!.id;
 
-      const [cashAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId: t1Id, legalEntityId: t1Entity1Id, accountCode: '1110', name: 'الصندوق', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true,
-      }).returning();
-      const [salesAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId: t1Id, legalEntityId: t1Entity1Id, accountCode: '4100', name: 'المبيعات', accountType: 'REVENUE', normalBalance: 'CREDIT', isPostable: true,
-      }).returning();
-      const [vatAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId: t1Id, legalEntityId: t1Entity1Id, accountCode: '2130', name: 'ضريبة المخرجات', accountType: 'LIABILITY', normalBalance: 'CREDIT', isPostable: true,
-      }).returning();
-      await tx.insert(accountMappings).values([
-        { tenantId: t1Id, legalEntityId: t1Entity1Id, mappingKey: 'CASH_VAULT', accountId: cashAcc!.id },
-        { tenantId: t1Id, legalEntityId: t1Entity1Id, mappingKey: 'SALES', accountId: salesAcc!.id },
-        { tenantId: t1Id, legalEntityId: t1Entity1Id, mappingKey: 'VAT_OUTPUT', accountId: vatAcc!.id },
-      ]);
+      const existingMappings = await tx
+        .select({ mappingKey: accountMappings.mappingKey })
+        .from(accountMappings)
+        .where(and(eq(accountMappings.tenantId, t1Id), eq(accountMappings.legalEntityId, t1Entity1Id)));
+      const mappingKeys = new Set(existingMappings.map((m) => m.mappingKey));
+      expect(mappingKeys.has('CASH_VAULT')).toBe(true);
+      expect(mappingKeys.has('SALES')).toBe(true);
+      expect(mappingKeys.has('VAT_OUTPUT')).toBe(true);
 
       const [dev] = await tx.insert(devices).values({
         tenantId: t1Id, legalEntityId: t1Entity1Id, branchId: t1Branch1Id, deviceCode: `POS-N-${uniqueSuffix}`, deviceName: 'Num POS', deviceType: 'POS_TERMINAL',
@@ -193,53 +192,17 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
   }, 90000);
 
   afterAll(async () => {
-    if (db && createdTenantIds.length > 0) {
-      try {
-        await db.delete(documentNumberAllocations).where(inArray(documentNumberAllocations.tenantId, createdTenantIds));
-        await db.delete(documentSequences).where(inArray(documentSequences.tenantId, createdTenantIds));
-        await db.delete(payments).where(inArray(payments.tenantId, createdTenantIds));
-        await db.delete(orderLines).where(inArray(orderLines.tenantId, createdTenantIds));
-        await db.delete(salesOrders).where(inArray(salesOrders.tenantId, createdTenantIds));
-        await db.delete(posShifts).where(inArray(posShifts.tenantId, createdTenantIds));
-        await db.delete(journalLines).where(inArray(journalLines.tenantId, createdTenantIds));
-        await db.delete(journalEntries).where(inArray(journalEntries.tenantId, createdTenantIds));
-        await db.delete(accountMappings).where(inArray(accountMappings.tenantId, createdTenantIds));
-        await db.delete(chartOfAccounts).where(inArray(chartOfAccounts.tenantId, createdTenantIds));
-        await db.delete(fiscalPeriods).where(inArray(fiscalPeriods.tenantId, createdTenantIds));
-        await db.delete(idempotencyKeys).where(inArray(idempotencyKeys.tenantId, createdTenantIds));
-        await db.delete(items).where(inArray(items.tenantId, createdTenantIds));
-        await db.delete(categories).where(inArray(categories.tenantId, createdTenantIds));
-        await db.delete(unitsOfMeasure).where(inArray(unitsOfMeasure.tenantId, createdTenantIds));
-        await db.delete(devices).where(inArray(devices.tenantId, createdTenantIds));
-        await db.delete(pdplConsents).where(inArray(pdplConsents.tenantId, createdTenantIds));
-        await db.delete(onboardingProgress).where(inArray(onboardingProgress.tenantId, createdTenantIds));
-        await db.delete(tenantIndustryPacks).where(inArray(tenantIndustryPacks.tenantId, createdTenantIds));
-        await db.delete(tenantSubscriptions).where(inArray(tenantSubscriptions.tenantId, createdTenantIds));
-        await db.delete(auditLogs).where(inArray(auditLogs.tenantId, createdTenantIds));
-        await db.delete(warehouses).where(inArray(warehouses.tenantId, createdTenantIds));
-        await db.delete(branches).where(inArray(branches.tenantId, createdTenantIds));
-        await db.delete(legalEntities).where(inArray(legalEntities.tenantId, createdTenantIds));
-        await db.delete(groups).where(inArray(groups.tenantId, createdTenantIds));
-        const memberships = await db.select({ id: userMemberships.id }).from(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-        if (memberships.length > 0) {
-          await db.delete(membershipScopes).where(inArray(membershipScopes.membershipId, memberships.map((m) => m.id)));
-        }
-        await db.delete(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-        const tenantRoles = await db.select({ id: roles.id }).from(roles).where(inArray(roles.tenantId, createdTenantIds));
-        if (tenantRoles.length > 0) {
-          await db.delete(rolePermissions).where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
-        }
-        await db.delete(roles).where(inArray(roles.tenantId, createdTenantIds));
-        await db.delete(tenants).where(inArray(tenants.id, createdTenantIds));
-        if (createdUserIds.length > 0) {
-          await db.delete(users).where(inArray(users.id, createdUserIds));
-        }
-      } catch {
-        // Best-effort cleanup
-      }
+    try {
+      await cleanupTestTenants({
+        db,
+        withTenantContext,
+        tenants: createdTenants,
+        userIds: createdUserIds,
+      });
+    } finally {
+      if (sqlClient) await sqlClient.end();
     }
-    if (sqlClient) await sqlClient.end();
-  }, 45000);
+  }, 120000);
 
   it('isolates sequences across tenants, legal entities, document types, and branches', async () => {
     // Tenant 1 Entity 1 vs Tenant 2 Entity 1
@@ -285,7 +248,7 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
     // Cross-tenant isolation: Tenant 2 cannot see Tenant 1 sequences
     const t2List = await apiCall('/document-numbering/sequences', { token: token2 });
     expect(t2List.body.data.every((s: any) => s.legalEntityId === t2EntityId)).toBe(true);
-  }, 30000);
+  }, 90000);
 
   it('allocates 20 unique sequential numbers under 20x concurrent requests with zero duplicates', async () => {
     const results = await Promise.all(
@@ -311,9 +274,12 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
     });
     expect(lockedEdit.status).toBe(409);
 
-    // Close the fiscal period in DB, then update startingNumber to 200 (> current 100) -> 200 OK
+    // Close the fiscal period(s) in DB for this entity, then update startingNumber to 200 (> current 100) -> 200 OK
     await withTenantContext({ tenantId: t1Id, userId: t1UserId, scopes: ['*'] } as any, async (tx) => {
-      await tx.update(fiscalPeriods).set({ status: 'CLOSED' }).where(eq(fiscalPeriods.id, t1PeriodId));
+      await tx
+        .update(fiscalPeriods)
+        .set({ status: 'CLOSED' })
+        .where(and(eq(fiscalPeriods.tenantId, t1Id), eq(fiscalPeriods.legalEntityId, t1Entity1Id)));
     });
 
     const postCloseEdit = await apiCall('/document-numbering/sequences', {
@@ -336,9 +302,12 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
   }, 30000);
 
   it('assigns final server commercial number on Offline POS sync and never reuses numbers from failed transactions', async () => {
-    // Re-open fiscal period after the previous period-close test so sales posting is permitted
+    // Re-open fiscal period(s) after the previous period-close test so sales posting is permitted
     await withTenantContext({ tenantId: t1Id, userId: t1UserId, scopes: ['*'] } as any, async (tx) => {
-      await tx.update(fiscalPeriods).set({ status: 'OPEN' }).where(eq(fiscalPeriods.id, t1PeriodId));
+      await tx
+        .update(fiscalPeriods)
+        .set({ status: 'OPEN' })
+        .where(and(eq(fiscalPeriods.tenantId, t1Id), eq(fiscalPeriods.legalEntityId, t1Entity1Id)));
     });
 
     // 1. Offline POS sync with OFFLINE-... gets final POS-... commercial number
@@ -363,9 +332,13 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
     expect(offlineRes.body.data.orderNumber).toMatch(/^POS-\d{4}-000001$/);
     expect(offlineRes.body.data.notes).toContain(`OFFLINE-TMP-${uniqueSuffix}`);
 
-    // 2. Delete VAT_OUTPUT so next AUTO order fails mid-transaction AFTER allocating POS-2026-000002
+    // 2. Delete VAT_OUTPUT mapping and deactivate standard 211200 fallback so next AUTO order fails mid-transaction AFTER allocating POS-2026-000002
     await withTenantContext({ tenantId: t1Id, userId: t1UserId, scopes: ['*'] } as any, async (tx) => {
       await tx.delete(accountMappings).where(and(eq(accountMappings.tenantId, t1Id), eq(accountMappings.mappingKey, 'VAT_OUTPUT')));
+      await tx
+        .update(chartOfAccounts)
+        .set({ status: 'INACTIVE' })
+        .where(and(eq(chartOfAccounts.tenantId, t1Id), eq(chartOfAccounts.legalEntityId, t1Entity1Id), eq(chartOfAccounts.accountCode, '211200')));
     });
 
     const failedAuto = await apiCall('/sales/orders', {

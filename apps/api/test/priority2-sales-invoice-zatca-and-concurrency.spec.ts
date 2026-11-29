@@ -263,15 +263,7 @@ describe('Priority 2 Final Closure — SALES_INVOICE + GL + ZATCA & Full-Matrix 
         .returning();
       customerPartnerId = cust!.id;
 
-      await tx.insert(fiscalPeriods).values({
-        tenantId,
-        legalEntityId,
-        periodName: '2026-P2C',
-        startDate: new Date('2026-01-01T00:00:00Z'),
-        endDate: new Date('2026-12-31T23:59:59Z'),
-        status: 'OPEN',
-      });
-
+      // Fiscal periods (12 monthly) and COA (47 accounts) are auto-provisioned during onboardTenant.
       // Resolve auto-provisioned COA accounts (created by CoaProvisioningService during onboard)
       const coaRows = await tx
         .select()
@@ -414,9 +406,7 @@ describe('Priority 2 Final Closure — SALES_INVOICE + GL + ZATCA & Full-Matrix 
           await tx.delete(categories).where(eq(categories.tenantId, tId));
           await tx.delete(warehouses).where(eq(warehouses.tenantId, tId));
           await tx.delete(branches).where(eq(branches.tenantId, tId));
-          await tx.delete(legalEntities).where(eq(legalEntities.tenantId, tId));
-          await tx.delete(groups).where(eq(groups.tenantId, tId));
-          await tx.delete(auditLogs).where(eq(auditLogs.tenantId, tId));
+          // Note: audit_logs and zatca_audit_logs are append-only; never DELETE them inside Phase 1 tx.
           await tx.delete(onboardingProgress).where(eq(onboardingProgress.tenantId, tId));
           await tx.delete(pdplConsents).where(eq(pdplConsents.tenantId, tId));
           await tx.delete(tenantIndustryPacks).where(eq(tenantIndustryPacks.tenantId, tId));
@@ -431,8 +421,11 @@ describe('Priority 2 Final Closure — SALES_INVOICE + GL + ZATCA & Full-Matrix 
             await tx.delete(rolePermissions).where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
           }
           await tx.delete(roles).where(eq(roles.tenantId, tId));
-          await tx.delete(tenants).where(eq(tenants.id, tId));
         });
+        // Phase 2: Best-effort isolated parent-shell deletes
+        try { await db.delete(legalEntities).where(eq(legalEntities.tenantId, tId)); } catch {}
+        try { await db.delete(groups).where(eq(groups.tenantId, tId)); } catch {}
+        try { await db.delete(tenants).where(eq(tenants.id, tId)); } catch {}
       }
       if (createdUserIds.length > 0) {
         await db.delete(users).where(inArray(users.id, createdUserIds));

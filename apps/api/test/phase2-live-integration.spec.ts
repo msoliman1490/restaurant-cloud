@@ -67,8 +67,13 @@ describe('Phase 2: Live Application Integration — Authentication, Tenancy & Pe
         display_name VARCHAR(255) NOT NULL,
         phone VARCHAR(50),
         password_hash VARCHAR(255) NOT NULL,
-        status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+        status VARCHAR(30) NOT NULL DEFAULT 'ACTIVE',
         mfa_required BOOLEAN NOT NULL DEFAULT false,
+        is_platform_admin BOOLEAN NOT NULL DEFAULT false,
+        email_verified_at TIMESTAMPTZ,
+        phone_verified_at TIMESTAMPTZ,
+        failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TIMESTAMPTZ,
         last_login_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -77,16 +82,20 @@ describe('Phase 2: Live Application Integration — Authentication, Tenancy & Pe
       CREATE TABLE IF NOT EXISTS roles (
         id UUID PRIMARY KEY,
         tenant_id UUID,
-        name VARCHAR(50) NOT NULL,
+        code VARCHAR(50) NOT NULL DEFAULT '',
+        name VARCHAR(255) NOT NULL,
         description TEXT,
         is_system BOOLEAN DEFAULT false,
+        is_system_role BOOLEAN NOT NULL DEFAULT false,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
       CREATE TABLE IF NOT EXISTS permissions (
         id UUID PRIMARY KEY,
         code VARCHAR(100) NOT NULL UNIQUE,
-        module VARCHAR(50) NOT NULL,
+        module VARCHAR(50),
+        resource VARCHAR(50) NOT NULL DEFAULT '',
+        action VARCHAR(50) NOT NULL DEFAULT '',
         description TEXT
       );
 
@@ -101,7 +110,7 @@ describe('Phase 2: Live Application Integration — Authentication, Tenancy & Pe
         tenant_id UUID NOT NULL REFERENCES tenants(id),
         user_id UUID NOT NULL REFERENCES users(id),
         role_id UUID NOT NULL REFERENCES roles(id),
-        status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+        status VARCHAR(30) NOT NULL DEFAULT 'ACTIVE',
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
@@ -112,9 +121,26 @@ describe('Phase 2: Live Application Integration — Authentication, Tenancy & Pe
         legal_name VARCHAR(255) NOT NULL,
         commercial_name VARCHAR(255),
         cr_number VARCHAR(50),
-        vat_number VARCHAR(15) NOT NULL,
+        vat_number VARCHAR(50) NOT NULL,
         functional_currency VARCHAR(3) DEFAULT 'SAR',
         timezone VARCHAR(50) DEFAULT 'Asia/Riyadh',
+        building_number VARCHAR(10),
+        postal_code VARCHAR(10),
+        additional_number VARCHAR(10),
+        street_name VARCHAR(255),
+        district VARCHAR(255),
+        city VARCHAR(120),
+        short_address VARCHAR(16),
+        country VARCHAR(100) DEFAULT 'المملكة العربية السعودية',
+        fiscal_year_start_month INTEGER NOT NULL DEFAULT 1,
+        fiscal_year_start_day INTEGER NOT NULL DEFAULT 1,
+        initialization_status VARCHAR(30) NOT NULL DEFAULT 'NOT_INITIALIZED',
+        initialized_at TIMESTAMPTZ,
+        initialization_last_attempt_at TIMESTAMPTZ,
+        initialization_error TEXT,
+        initialization_version INTEGER NOT NULL DEFAULT 1,
+        initialized_by UUID,
+        initialization_idempotency_key VARCHAR(255),
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
@@ -135,21 +161,36 @@ describe('Phase 2: Live Application Integration — Authentication, Tenancy & Pe
       CREATE TABLE IF NOT EXISTS warehouses (
         id UUID PRIMARY KEY,
         tenant_id UUID NOT NULL REFERENCES tenants(id),
+        legal_entity_id UUID REFERENCES legal_entities(id),
         branch_id UUID REFERENCES branches(id),
         code VARCHAR(50) NOT NULL,
         name VARCHAR(255) NOT NULL,
-        created_at TIMESTAMPTZ DEFAULT NOW()
+        name_ar VARCHAR(255),
+        name_en VARCHAR(255),
+        warehouse_type VARCHAR(50) NOT NULL DEFAULT 'BRANCH',
+        manager_id UUID,
+        address TEXT,
+        status VARCHAR(30) NOT NULL DEFAULT 'ACTIVE',
+        allow_receiving BOOLEAN NOT NULL DEFAULT true,
+        allow_issuing BOOLEAN NOT NULL DEFAULT true,
+        allow_transfer BOOLEAN NOT NULL DEFAULT true,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
       CREATE TABLE IF NOT EXISTS devices (
         id UUID PRIMARY KEY,
         tenant_id UUID NOT NULL REFERENCES tenants(id),
+        legal_entity_id UUID REFERENCES legal_entities(id),
         branch_id UUID NOT NULL REFERENCES branches(id),
         device_code VARCHAR(50) NOT NULL,
+        name VARCHAR(255),
         device_type VARCHAR(30) DEFAULT 'POS',
+        cash_vault_id UUID,
         device_epoch UUID DEFAULT gen_random_uuid() NOT NULL,
         public_key_fingerprint TEXT,
-        status VARCHAR(20) DEFAULT 'ACTIVE',
+        ip_address VARCHAR(50),
+        status VARCHAR(30) DEFAULT 'ACTIVE',
         last_seen_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );

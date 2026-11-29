@@ -2105,7 +2105,7 @@ export class SalesService {
         totalRestoredCost = restockRes.totalRestoredCost;
       }
 
-      const isFullRefund = refundAmt >= grandTotal - 0.0001;
+      const isFullRefund = alreadyRefunded + refundAmt >= grandTotal - 0.0001;
       const newStatus = isFullRefund ? OrderStatus.REFUNDED : OrderStatus.PARTIALLY_REFUNDED;
 
       const [updatedOrder] = await tx
@@ -2114,9 +2114,11 @@ export class SalesService {
         .where(eq(salesOrders.id, order.id))
         .returning();
 
-      // Post Reversing / Refund Journal Entry matching tender disbursements via PostingEngine INSIDE tx
-      const netRefund = refundAmt / 1.15;
-      const vatRefund = refundAmt - netRefund;
+      // Post Reversing / Refund Journal Entry prorated from order's actual subtotal & taxTotal (not hardcoded /1.15)
+      const orderTaxTotal = parseFloat(order.taxTotal || '0');
+      const refundRatio = grandTotal > 0 ? Math.min(1, refundAmt / grandTotal) : 1;
+      const vatRefund = Number((orderTaxTotal * refundRatio).toFixed(4));
+      const netRefund = Number((refundAmt - vatRefund).toFixed(4));
       const refundJournalLines: Array<PostingLineInput> = [];
 
       // 1. Debit Sales Revenue (Reversal)

@@ -274,6 +274,34 @@
       "when": 1795595000000,
       "tag": "0038_fiscal_year_closing_and_opening_balances",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1795700000000,
+      "tag": "0039_company_initialization_metadata",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1795850000000,
+      "tag": "0040_company_remediation_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1795880000000,
+      "tag": "0041_phase5_2_5_3_security_rls_and_ledger_immutability",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1795920000000,
+      "tag": "0042_phase6_ap_subledger_unification_bridge",
+      "breakpoints": true
     }
   ]
 }

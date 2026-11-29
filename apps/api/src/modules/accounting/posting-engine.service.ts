@@ -56,6 +56,10 @@ export interface PostJournalParams {
   lines: PostingLineInput[];
   /** Internal engine-only bypass strictly for atomic Fiscal Year CLOSING / REVERSAL entries */
   allowClosingForYearId?: string;
+  /** Optional link to the original posted journal entry being reversed (written immutably at INSERT) */
+  reversalOfId?: string | null;
+  /** Optional idempotency key for duplicate-posting protection */
+  idempotencyKey?: string | null;
 }
 
 @Injectable()
@@ -200,6 +204,7 @@ export class PostingEngineService {
       // 3. System Default (Well-known standard chart codes)
       const standardDefaultCodes: Record<string, string> = {
         [DefaultAccountMappingKey.SALES]: '411000',
+        [DefaultAccountMappingKey.SALES_RETURNS]: '412000',
         [DefaultAccountMappingKey.VAT_OUTPUT]: '211200',
         [DefaultAccountMappingKey.VAT_INPUT]: '114200',
         [DefaultAccountMappingKey.COGS]: '511000',
@@ -212,6 +217,13 @@ export class PostingEngineService {
         [DefaultAccountMappingKey.APPLE_PAY_CLEARING]: '111500',
         [DefaultAccountMappingKey.STC_PAY_CLEARING]: '111600',
         [DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE]: '113100',
+        [DefaultAccountMappingKey.ACCOUNTS_PAYABLE]: '211100',
+        [DefaultAccountMappingKey.GRNI]: '214000',
+        [DefaultAccountMappingKey.PURCHASE_PRICE_VARIANCE]: '514000',
+        [DefaultAccountMappingKey.CUSTOMER_ADVANCES]: '213000',
+        [DefaultAccountMappingKey.VENDOR_PREPAYMENTS]: '115000',
+        [DefaultAccountMappingKey.DISCOUNTS_RECEIVED]: '422000',
+        [DefaultAccountMappingKey.RETAINED_EARNINGS]: '311000',
         [DefaultAccountMappingKey.AGGREGATOR_RECEIVABLE]: '113200',
         [DefaultAccountMappingKey.AGGREGATOR_COMMISSION]: '512000',
         [DefaultAccountMappingKey.GATEWAY_FEES]: '512100',
@@ -434,18 +446,52 @@ export class PostingEngineService {
         description: string | null;
       }> = [];
 
+      // 0. Idempotency check if idempotencyKey provided
+      if (params.idempotencyKey) {
+        const [existingIdemp] = await tx
+          .select()
+          .from(journalEntries)
+          .where(
+            and(
+              eq(journalEntries.tenantId, context.tenantId),
+              eq(journalEntries.idempotencyKey, params.idempotencyKey)
+            )
+          )
+          .limit(1);
+        if (existingIdemp) {
+          const existingLines = await tx
+            .select()
+            .from(journalLines)
+            .where(eq(journalLines.journalEntryId, existingIdemp.id));
+          return { ...existingIdemp, lines: existingLines };
+        }
+      }
+
+      let totalDebitMinor = 0;
+      let totalCreditMinor = 0;
+
       for (const line of params.lines) {
-        const d = parseFloat(String(line.debit || '0'));
-        const c = parseFloat(String(line.credit || '0'));
+        const d = parseFloat(String(line.debit ?? '0'));
+        const c = parseFloat(String(line.credit ?? '0'));
+
+        if (!Number.isFinite(d) || !Number.isFinite(c)) {
+          throw new BadRequestException('القيم المدينة والدائنة يجب أن تكون أرقاماً صالحة');
+        }
 
         if (d < 0 || c < 0) {
           throw new BadRequestException('القيم المدينة والدائنة لا يمكن أن تكون سالبة');
+        }
+
+        if (d > 0 && c > 0) {
+          throw new BadRequestException('لا يمكن أن يحتوي السطر الواحد على قيمة مدينة ودائنة معاً');
         }
 
         if (d === 0 && c === 0) {
           continue; // Skip zero line
         }
 
+        totalDebitMinor += Math.round(d * 10000);
+        totalCreditMinor += Math.round(c * 10000);
         totalDebit += d;
         totalCredit += c;
 
@@ -476,12 +522,15 @@ export class PostingEngineService {
         throw new BadRequestException('يجب أن يحتوي القيد على بندين على الأقل');
       }
 
-      const discrepancy = Math.abs(totalDebit - totalCredit);
-      if (discrepancy > 0.0001) {
+      const discrepancyMinor = Math.abs(totalDebitMinor - totalCreditMinor);
+      if (discrepancyMinor > 1) {
         throw new BadRequestException(
-          `قيد غير متوازن: إجمالي المدين (${totalDebit.toFixed(4)}) لا يساوي إجمالي الدائن (${totalCredit.toFixed(4)})، الفرق: ${discrepancy.toFixed(4)}`
+          `قيد غير متوازن: إجمالي المدين (${(totalDebitMinor / 10000).toFixed(4)}) لا يساوي إجمالي الدائن (${(totalCreditMinor / 10000).toFixed(4)})، الفرق: ${(discrepancyMinor / 10000).toFixed(4)}`
         );
       }
+
+      totalDebit = totalDebitMinor / 10000;
+      totalCredit = totalCreditMinor / 10000;
 
       // 3. Unique Journal Number check
       const [existing] = await tx
@@ -500,7 +549,7 @@ export class PostingEngineService {
         throw new ConflictException(`رقم القيد '${params.journalNumber}' موجود مسبقاً في هذه المنشأة`);
       }
 
-      // 4. Insert Journal Header
+      // 4. Insert Journal Header (reversalOfId & idempotencyKey written atomically at INSERT)
       const [entry] = await tx
         .insert(journalEntries)
         .values({
@@ -520,6 +569,8 @@ export class PostingEngineService {
           documentDate: entryDate,
           entryDate,
           fiscalPeriodId,
+          reversalOfId: params.reversalOfId || null,
+          idempotencyKey: params.idempotencyKey || null,
           postedAt: new Date(),
           postedBy: context.userId,
           approvedBy: context.userId,

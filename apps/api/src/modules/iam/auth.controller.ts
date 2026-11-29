@@ -12,6 +12,7 @@ import { AuthService } from './auth.service';
 import { TenantContextGuard } from '../../common/guards/tenant-context.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
+import { Public } from '../../common/decorators/public.decorator';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import {
   LoginRequestSchema,
@@ -30,6 +31,7 @@ import { TenantContext } from '@restaurant-cloud/domain-kernel';
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
+  @Public()
   @Post('auth/login')
   async login(@Body() body: unknown) {
     const validatedDto = LoginRequestSchema.parse(body);
@@ -40,6 +42,7 @@ export class AuthController {
     };
   }
 
+  @Public()
   @Post('auth/forgot-password')
   async forgotPassword(@Body() body: unknown) {
     const validatedDto = ForgotPasswordRequestSchema.parse(body);
@@ -50,6 +53,7 @@ export class AuthController {
     };
   }
 
+  @Public()
   @Post('auth/reset-password')
   async resetPassword(@Body() body: unknown) {
     const validatedDto = ResetPasswordRequestSchema.parse(body);
@@ -60,6 +64,7 @@ export class AuthController {
     };
   }
 
+  @Public()
   @Post('auth/request-verification')
   async requestVerification(@Body() body: unknown) {
     const validatedDto = RequestVerificationSchema.parse(body);
@@ -70,6 +75,7 @@ export class AuthController {
     };
   }
 
+  @Public()
   @Post('auth/verify-contact')
   async verifyContact(@Body() body: unknown) {
     const validatedDto = VerifyContactSchema.parse(body);

@@ -11,6 +11,9 @@ import {
 import { z } from 'zod';
 import { SaasService } from './saas.service';
 import { TenantContextGuard } from '../../common/guards/tenant-context.guard';
+import { PermissionsGuard } from '../../common/guards/permissions.guard';
+import { RequirePermissions } from '../../common/decorators/permissions.decorator';
+import { Public } from '../../common/decorators/public.decorator';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import { TenantContext } from '@restaurant-cloud/domain-kernel';
 
@@ -54,18 +57,21 @@ const PdplRequestSchema = z.object({
 export class SaasController {
   constructor(private readonly saasService: SaasService) {}
 
+  @Public()
   @Get('public/plans')
   async listPublicPlans() {
     const data = await this.saasService.listPublicPlans();
     return { success: true, data };
   }
 
+  @Public()
   @Get('public/policies')
   async listPublicPolicies() {
     const data = await this.saasService.listPublicPolicies();
     return { success: true, data };
   }
 
+  @Public()
   @Post('webhooks/payment')
   async handlePaymentWebhook(
     @Headers('x-saas-webhook-signature') signature: string | undefined,
@@ -88,14 +94,16 @@ export class SaasController {
   }
 
   @Get('subscription')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.read')
   async getSubscriptionOverview(@CurrentContext() context: TenantContext) {
     const data = await this.saasService.getTenantSubscriptionOverview(context);
     return { success: true, data };
   }
 
   @Post('billing/checkout')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.manage')
   async createCheckout(
     @CurrentContext() context: TenantContext,
     @Body() body: unknown
@@ -106,7 +114,8 @@ export class SaasController {
   }
 
   @Post('subscription/cancel')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.manage')
   async cancelSubscription(
     @CurrentContext() context: TenantContext,
     @Body() body: unknown
@@ -117,7 +126,8 @@ export class SaasController {
   }
 
   @Patch('subscription/auto-renew')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.manage')
   async toggleAutoRenew(
     @CurrentContext() context: TenantContext,
     @Body() body: unknown
@@ -128,14 +138,16 @@ export class SaasController {
   }
 
   @Get('onboarding')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.read')
   async getOnboardingProgress(@CurrentContext() context: TenantContext) {
     const data = await this.saasService.getOnboardingProgress(context);
     return { success: true, data };
   }
 
   @Patch('onboarding')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.update')
   async updateOnboardingProgress(
     @CurrentContext() context: TenantContext,
     @Body() body: unknown
@@ -146,14 +158,16 @@ export class SaasController {
   }
 
   @Get('pdpl/consents')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.read')
   async listPdplConsents(@CurrentContext() context: TenantContext) {
     const data = await this.saasService.listPdplConsents(context);
     return { success: true, data };
   }
 
   @Post('pdpl/data-request')
-  @UseGuards(TenantContextGuard)
+  @UseGuards(TenantContextGuard, PermissionsGuard)
+  @RequirePermissions('tenant.manage')
   async submitPdplDataRequest(
     @CurrentContext() context: TenantContext,
     @Body() body: unknown

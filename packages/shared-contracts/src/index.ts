@@ -48,6 +48,11 @@ import {
   SettlementBatchStatus,
   SettlementDiscrepancyType,
   SettlementDiscrepancyStatus,
+  CompanyInitializationStatus,
+  CompanyReadinessStatus,
+  ReadinessSeverity,
+  ReadinessCategory,
+  RemediationActionType,
 } from '@restaurant-cloud/domain-kernel';
 
 // ====================================================================
@@ -77,6 +82,9 @@ export const CreateTenantRequestSchema = z.object({
     postalCode: z.string().max(20).optional(),
     additionalNumber: z.string().max(20).optional(),
     countryCode: z.string().length(2).optional().default('SA'),
+    fiscalYearStartMonth: z.number().int().min(1).max(12).optional().default(1),
+    fiscalYearStartDay: z.number().int().min(1).max(28).optional().default(1),
+    initializeFiscalYear: z.boolean().optional().default(true),
   }),
   initialAdminUser: z.object({
     email: z.string().email(),
@@ -153,6 +161,13 @@ export const CreateLegalEntityRequestSchema = z.object({
   vatNumber: z.string().regex(/^3\d{9}00003$/, 'Saudi VAT number must be 15 digits, start with 3, and end with 00003'),
   functionalCurrency: z.string().length(3).default('SAR'),
   timezone: z.string().default('Asia/Riyadh'),
+  fiscalYearStartMonth: z.number().int().min(1).max(12).optional().default(1),
+  fiscalYearStartDay: z.number().int().min(1).max(28).optional().default(1),
+  initializeFiscalYear: z.boolean().optional().default(true),
+  createDefaultBranch: z.boolean().optional().default(true),
+  createDefaultWarehouse: z.boolean().optional().default(true),
+  defaultBranchBusinessType: z.nativeEnum(BusinessType).optional().default(BusinessType.RESTAURANT),
+  idempotencyKey: z.string().min(3).max(255).optional(),
   ...SaudiNationalAddressFields,
 });
 
@@ -1121,7 +1136,6 @@ export const UpdateDraftJournalEntrySchema = z.object({
   notes: z.string().max(1000).optional(),
   entryDate: z.string().optional(),
   dueDate: z.string().optional(),
-  status: z.nativeEnum(JournalStatus).optional(),
   lines: z.array(JournalLineCreateSchema).min(2).optional(),
 });
 export type UpdateDraftJournalEntryRequest = z.infer<typeof UpdateDraftJournalEntrySchema>;
@@ -1594,8 +1608,9 @@ export type ReopenFiscalYearRequest = z.infer<typeof ReopenFiscalYearSchema>;
 
 export const FinancialReportQuerySchema = z.object({
   legalEntityId: z.string().uuid(),
-  startDate: z.string().datetime().optional(),
-  endDate: z.string().datetime().optional(),
+  startDate: z.string().optional(),
+  endDate: z.string().optional(),
+  asOfDate: z.string().optional(),
   branchId: z.string().uuid().optional(),
   costCenterId: z.string().uuid().optional(),
 });
@@ -1603,15 +1618,20 @@ export type FinancialReportQuery = z.infer<typeof FinancialReportQuerySchema>;
 
 export const VatReturnReportQuerySchema = z.object({
   legalEntityId: z.string().uuid(),
-  startDate: z.string().datetime(),
-  endDate: z.string().datetime(),
+  startDate: z.string(),
+  endDate: z.string(),
+  branchId: z.string().uuid().optional(),
 });
 export type VatReturnReportQuery = z.infer<typeof VatReturnReportQuerySchema>;
 
 export const AgingReportQuerySchema = z.object({
   legalEntityId: z.string().uuid(),
-  asOfDate: z.string().datetime().optional(),
+  asOfDate: z.string().optional(),
   entityType: z.enum(['CUSTOMER', 'SUPPLIER']).default('CUSTOMER'),
+  branchId: z.string().uuid().optional(),
+  partnerId: z.string().uuid().optional(),
+  currency: z.string().length(3).optional(),
+  status: z.enum(['ALL_OPEN', 'POSTED', 'PARTIALLY_PAID', 'OVERDUE']).optional().default('ALL_OPEN'),
 });
 export type AgingReportQuery = z.infer<typeof AgingReportQuerySchema>;
 
@@ -1902,6 +1922,49 @@ export const PostSettlementBatchSchema = z.object({
   notes: z.string().max(500).optional(),
 });
 export type PostSettlementBatchRequest = z.infer<typeof PostSettlementBatchSchema>;
+
+// ====================================================================
+// 26. Company Readiness & Controlled Legacy Remediation (Phase 4C)
+// ====================================================================
+
+export const CompanyReadinessQuerySchema = z.object({
+  readinessStatus: z.nativeEnum(CompanyReadinessStatus).optional(),
+  category: z.nativeEnum(ReadinessCategory).optional(),
+  severity: z.nativeEnum(ReadinessSeverity).optional(),
+  legalEntityId: z.string().uuid().optional(),
+  groupId: z.string().uuid().optional(),
+  initializationStatus: z.nativeEnum(CompanyInitializationStatus).optional(),
+  search: z.string().max(150).optional(),
+  sortBy: z.enum(['legalName', 'createdAt', 'readinessStatus', 'criticalCount']).optional().default('createdAt'),
+  sortDir: z.enum(['asc', 'desc']).optional().default('desc'),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+});
+export type CompanyReadinessQuery = z.infer<typeof CompanyReadinessQuerySchema>;
+
+export const RemediationPreviewRequestSchema = z.object({
+  actionType: z.nativeEnum(RemediationActionType),
+  mappingId: z.string().uuid().optional(),
+  targetAccountId: z.string().uuid().optional(),
+  fiscalYearStartMonth: z.number().int().min(1).max(12).optional(),
+  fiscalYearStartDay: z.number().int().min(1).max(28).optional(),
+  branchCode: z.string().min(2).max(50).optional(),
+  branchName: z.string().min(2).max(255).optional(),
+  warehouseCode: z.string().min(2).max(50).optional(),
+  warehouseName: z.string().min(2).max(255).optional(),
+});
+export type RemediationPreviewRequest = z.infer<typeof RemediationPreviewRequestSchema>;
+
+export const RemediationExecuteRequestSchema = RemediationPreviewRequestSchema.extend({
+  previewHash: z.string().min(16).max(128),
+  confirmed: z.literal(true, {
+    errorMap: () => ({ message: 'Explicit confirmation (confirmed: true) is required to execute remediation' }),
+  }),
+  idempotencyKey: z.string().min(3).max(255).optional(),
+  reason: z.string().max(500).optional(),
+});
+export type RemediationExecuteRequest = z.infer<typeof RemediationExecuteRequestSchema>;
+
 
 
 

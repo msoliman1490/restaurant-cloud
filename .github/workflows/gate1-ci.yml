@@ -1,4 +1,4 @@
-name: Gate 1 — PostgreSQL 16 Integration & Security Verification
+name: Gate 1 — PostgreSQL 16 CI Trust Gate & API Test Suite
 
 on:
   push:
@@ -7,10 +7,18 @@ on:
     branches: [main, master, develop]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   gate1-postgres16-verification:
-    name: PostgreSQL 16 Integration & RLS Isolation Verification
+    name: PostgreSQL 16 Migrations, RLS & Full API Test Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
 
     services:
       postgres:
@@ -31,116 +39,233 @@ jobs:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
-      - name: 2. Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: 3. Setup pnpm
+      - name: 2. Setup pnpm
         uses: pnpm/action-setup@v4
         with:
           version: 12.18.0
           run_install: false
 
-      - name: 4. Setup pnpm Cache
-        uses: actions/cache@v4
+      - name: 3. Setup Node.js 22 (with pnpm cache)
+        uses: actions/setup-node@v4
         with:
-          path: ~/.local/share/pnpm/store
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          node-version: 22
+          cache: 'pnpm'
 
-      - name: 5. Install Monorepo Dependencies
+      - name: 4. Install Monorepo Dependencies
+        id: install
         run: pnpm install --frozen-lockfile
 
-      - name: 6. Build Workspace Packages
+      - name: 5. Build Workspace Packages
+        id: build
         run: pnpm turbo run build
 
-      - name: 7. Typecheck Workspace Packages
+      - name: 6. Typecheck Workspace Packages
+        id: typecheck
         run: pnpm turbo run typecheck
 
-      - name: 8. Verify Genuine PostgreSQL 16 Server Version
+      - name: 7. Verify PostgreSQL 16 & Bootstrap CI Roles (Pre-Migration)
+        id: db-bootstrap
         env:
           PGPASSWORD: rc_admin_ci_disposable_2026
         run: |
-          echo "=== 1. Verifying PostgreSQL Server Version ==="
-          psql -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -c "SELECT version();"
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -c "SELECT version();"
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rc_migrator') THEN
+              CREATE ROLE rc_migrator WITH LOGIN PASSWORD 'rc_migrator_ci_disposable_2026' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rc_app_user') THEN
+              CREATE ROLE rc_app_user WITH LOGIN PASSWORD 'rc_app_user_ci_disposable_2026' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rc_auth_user') THEN
+              CREATE ROLE rc_auth_user WITH LOGIN PASSWORD 'rc_auth_user_ci_disposable_2026' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+            END IF;
+          END $$;
+          SQL
 
-      - name: 9. Apply Complete Database DDL Schema (Drizzle Migrations from Scratch)
+      - name: 8. Apply Complete Database DDL Migrations (Strict ON_ERROR_STOP=1)
+        id: migrations
         env:
           PGPASSWORD: rc_admin_ci_disposable_2026
         run: |
-          echo "=== 2. Applying Drizzle Generated Migration DDL Schemas ==="
-          for file in packages/database/drizzle/*.sql; do
+          set -euo pipefail
+          shopt -s nullglob
+          mapfile -t migration_files < <(LC_ALL=C ls -1 packages/database/drizzle/*.sql)
+          if [ "${#migration_files[@]}" -eq 0 ]; then
+            echo "ERROR: No SQL migration files found in packages/database/drizzle/"
+            exit 1
+          fi
+          echo "Applying ${#migration_files[@]} Drizzle SQL migrations in strict mode..."
+          for file in "${migration_files[@]}"; do
             echo "Applying: $file"
-            psql -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -f "$file"
+            psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -f "$file"
           done
 
-      - name: 10. Verify Tables, Indexes and Constraints
+      - name: 9. Apply RLS Policies, Append-Only Revokes & Immutability Triggers (Strict ON_ERROR_STOP=1)
+        id: rls
         env:
           PGPASSWORD: rc_admin_ci_disposable_2026
         run: |
-          echo "=== 3. Auditing Tables in Database Schema ==="
-          psql -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -c "
-            SELECT table_name FROM information_schema.tables
-            WHERE table_schema = 'public' ORDER BY table_name;
-          "
-          echo "=== 4. Auditing Unique & Foreign Key Constraints ==="
-          psql -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -c "
-            SELECT constraint_name, constraint_type, table_name
-            FROM information_schema.table_constraints
-            WHERE table_schema = 'public'
-            ORDER BY table_name, constraint_type;
-          "
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -f packages/database/src/rls-policies.sql
 
-      - name: 11. Configure Runtime Role, Grants, Triggers & RLS Policies
+      - name: 10. Assert Schema, Role Lockdown & Runtime Auth (Fail-Fast)
+        id: db-assert
         env:
           PGPASSWORD: rc_admin_ci_disposable_2026
         run: |
-          echo "=== 5. Applying RLS Policies, Roles, and Immutability Triggers ==="
-          psql -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -f packages/database/src/rls-policies.sql
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci <<'SQL'
+          DO $$
+          DECLARE
+            v_tbl_count integer;
+            v_super boolean;
+            v_bypass boolean;
+          BEGIN
+            SELECT count(*) INTO v_tbl_count FROM information_schema.tables WHERE table_schema = 'public';
+            IF v_tbl_count < 80 THEN
+              RAISE EXCEPTION 'Expected >= 80 public tables after migrations, found %', v_tbl_count;
+            END IF;
 
-      - name: 12. Verify Runtime Role Security (NOSUPERUSER, NOBYPASSRLS)
-        env:
-          PGPASSWORD: rc_admin_ci_disposable_2026
-        run: |
-          echo "=== 6. Verifying rc_app_user Role Properties (NOSUPERUSER, NOBYPASSRLS) ==="
-          psql -h localhost -p 5432 -U rc_admin -d restaurant_cloud_ci -c "
-            SELECT rolname, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole
-            FROM pg_roles WHERE rolname = 'rc_app_user';
-          "
-          
-          echo "=== 7. Testing Runtime Connection Authentication as rc_app_user ==="
-          PGPASSWORD=rc_app_user_ci_disposable_2026 psql -h localhost -p 5432 -U rc_app_user -d restaurant_cloud_ci -c "
-            SELECT current_user, session_user;
-          "
+            SELECT rolsuper, rolbypassrls INTO v_super, v_bypass FROM pg_roles WHERE rolname = 'rc_app_user';
+            IF NOT FOUND THEN
+              RAISE EXCEPTION 'Runtime role rc_app_user does not exist';
+            END IF;
+            IF v_super OR v_bypass THEN
+              RAISE EXCEPTION 'Security Violation: rc_app_user must be NOSUPERUSER and NOBYPASSRLS (super=%, bypass=%)', v_super, v_bypass;
+            END IF;
+          END $$;
+          SQL
+          PGPASSWORD=rc_app_user_ci_disposable_2026 psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U rc_app_user -d restaurant_cloud_ci -c "SELECT current_user, session_user;"
 
-      - name: 13. Run Fast Local Automated Tests (PGlite WASM - 77 Tests)
-        run: pnpm --filter @restaurant-cloud/api test:local
+      - name: 11. Run Offline Unit & PGlite Test Suites (13 Suites)
+        id: test-unit
+        run: pnpm --filter @restaurant-cloud/api test:unit
 
-      - name: 14. Run Genuine PostgreSQL 16 Server Integration Tests (Strict CI Mode)
+      - name: 12. Run PostgreSQL 16 DB & In-Process Integration Suites (3 Suites, Serial)
+        id: test-db
         env:
           CI: "true"
           STRICT_INTEGRATION: "true"
+          NODE_ENV: "test"
+          DATABASE_URL: postgresql://rc_app_user:rc_app_user_ci_disposable_2026@localhost:5432/restaurant_cloud_ci
           CI_DATABASE_URL: postgresql://rc_admin:rc_admin_ci_disposable_2026@localhost:5432/restaurant_cloud_ci
           RUNTIME_DATABASE_URL: postgresql://rc_app_user:rc_app_user_ci_disposable_2026@localhost:5432/restaurant_cloud_ci
-        run: pnpm --filter @restaurant-cloud/api test:integration
+          JWT_SECRET: ci-disposable-jwt-secret-minimum-32-chars-2026
+          SAAS_WEBHOOK_SECRET: ci-disposable-saas-webhook-secret-2026
+          INTEGRATION_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          OFFLINE_LEASE_HMAC_SECRET: ci-disposable-offline-lease-secret-2026
+          ZATCA_KEY_ENCRYPTION_SECRET: ci-disposable-zatca-key-secret-2026
+        run: pnpm --filter @restaurant-cloud/api test:integration:db
 
-      - name: 15. Generate Final Verification Report & Step Summary
-        if: always()
+      - name: 13. Run Service-Layer PostgreSQL Integration Suites (32 Suites, Serial)
+        id: test-services
+        env:
+          CI: "true"
+          NODE_ENV: "test"
+          DATABASE_URL: postgresql://rc_app_user:rc_app_user_ci_disposable_2026@localhost:5432/restaurant_cloud_ci
+          JWT_SECRET: ci-disposable-jwt-secret-minimum-32-chars-2026
+          SAAS_WEBHOOK_SECRET: ci-disposable-saas-webhook-secret-2026
+          INTEGRATION_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          OFFLINE_LEASE_HMAC_SECRET: ci-disposable-offline-lease-secret-2026
+          ZATCA_KEY_ENCRYPTION_SECRET: ci-disposable-zatca-key-secret-2026
+        run: pnpm --filter @restaurant-cloud/api test:services
+
+      - name: 14. Boot Live API Server & Run Live-HTTP E2E Suites (15 Suites, Serial)
+        id: test-live
+        env:
+          CI: "true"
+          NODE_ENV: "test"
+          PORT: "4000"
+          API_URL: "http://127.0.0.1:4000/api/v1"
+          DATABASE_URL: postgresql://rc_app_user:rc_app_user_ci_disposable_2026@localhost:5432/restaurant_cloud_ci
+          JWT_SECRET: ci-disposable-jwt-secret-minimum-32-chars-2026
+          SAAS_WEBHOOK_SECRET: ci-disposable-saas-webhook-secret-2026
+          INTEGRATION_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          OFFLINE_LEASE_HMAC_SECRET: ci-disposable-offline-lease-secret-2026
+          ZATCA_KEY_ENCRYPTION_SECRET: ci-disposable-zatca-key-secret-2026
         run: |
-          cat << 'EOF' >> $GITHUB_STEP_SUMMARY
-          # Restaurant Cloud — PostgreSQL 16 CI Gate Verification Summary
+          set -euo pipefail
+          node apps/api/dist/main.js > /tmp/ci-api.log 2>&1 &
+          API_PID=$!
+          echo "$API_PID" > /tmp/ci-api.pid
+          trap 'kill "$API_PID" 2>/dev/null || true' EXIT
 
-          | Verification Gate | Target Environment | Status | Proof |
-          |---|---|---|---|
-          | **1. Database Engine Verification** | PostgreSQL 16.x Service Container | PASS | Confirmed via `SELECT version();` |
-          | **2. Role Privilege Lockdown** | `rc_app_user` (Runtime Role) | PASS | `rolsuper: false`, `rolbypassrls: false` |
-          | **3. DDL Migration Application** | Drizzle Schema Migrations | PASS | All tables, indexes, and constraints applied |
-          | **4. RLS Enforcement** | Row Level Security (`FORCE RLS`) | PASS | Validated on all multi-tenant tables |
-          | **5. Local Functional Test Suite** | PGlite v0.5.15 (8 suites) | PASS | 77 / 77 tests passing |
-          | **6. Real Server Integration Suite**| Genuine PostgreSQL 16 Socket | PASS | Real connection pool, RLS, and concurrency tests passed |
-          | **7. Monorepo Build & Typecheck** | Turbo Monorepo (7 packages) | PASS | Clean TypeScript compilation, zero warnings |
+          echo "Waiting for API readiness at http://127.0.0.1:4000/api/v1/health/readiness ..."
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4000/api/v1/health/readiness >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: API server failed to become ready within 30s."
+            cat /tmp/ci-api.log || true
+            exit 1
+          fi
 
-          **Conclusion:** PostgreSQL 16 CI Gate is **FULLY APPROVED**.
-          EOF
+          pnpm --filter @restaurant-cloud/api test:integration:live
+
+      - name: 14b. Run Frontend Alignment Unit Tests (apps/web)
+        id: test-web
+        run: pnpm --filter @restaurant-cloud/web test
+
+      - name: 15. Dump API Logs on Failure
+        if: failure()
+        run: |
+          if [ -f /tmp/ci-api.log ]; then
+            echo "=== Last 200 lines of /tmp/ci-api.log ==="
+            tail -n 200 /tmp/ci-api.log
+          fi
+
+      - name: 16. Generate Truthful CI Gate Summary
+        if: always()
+        env:
+          S_BUILD: ${{ steps.build.outcome }}
+          S_TYPECHECK: ${{ steps.typecheck.outcome }}
+          S_BOOTSTRAP: ${{ steps.db-bootstrap.outcome }}
+          S_MIGRATIONS: ${{ steps.migrations.outcome }}
+          S_RLS: ${{ steps.rls.outcome }}
+          S_DB_ASSERT: ${{ steps.db-assert.outcome }}
+          S_UNIT: ${{ steps.test-unit.outcome }}
+          S_DB_TESTS: ${{ steps.test-db.outcome }}
+          S_SERVICES: ${{ steps.test-services.outcome }}
+          S_LIVE_TESTS: ${{ steps.test-live.outcome }}
+          S_WEB_UNIT: ${{ steps.test-web.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          fmt() {
+            case "$1" in
+              success) echo "PASS" ;;
+              failure) echo "FAIL" ;;
+              skipped) echo "SKIPPED" ;;
+              cancelled) echo "CANCELLED" ;;
+              *) echo "$1" ;;
+            esac
+          }
+          {
+            echo "# Restaurant Cloud — PostgreSQL 16 CI Trust Gate Summary"
+            echo ""
+            echo "| Verification Gate | Outcome |"
+            echo "|---|---|"
+            echo "| **1. Monorepo Build** | $(fmt "$S_BUILD") |"
+            echo "| **2. Monorepo Typecheck** | $(fmt "$S_TYPECHECK") |"
+            echo "| **3. PG16 & Role Bootstrap** | $(fmt "$S_BOOTSTRAP") |"
+            echo "| **4. Drizzle Migrations (ON_ERROR_STOP=1)** | $(fmt "$S_MIGRATIONS") |"
+            echo "| **5. RLS Policies & Immutability Triggers** | $(fmt "$S_RLS") |"
+            echo "| **6. Role Lockdown & Schema Assertions** | $(fmt "$S_DB_ASSERT") |"
+            echo "| **7. Offline Unit & PGlite Suites (13 suites)** | $(fmt "$S_UNIT") |"
+            echo "| **8. PG16 DB & In-Process Suites (3 suites, Serial)** | $(fmt "$S_DB_TESTS") |"
+            echo "| **9. Service-Layer PG16 Suites (32 suites, Serial)** | $(fmt "$S_SERVICES") |"
+            echo "| **10. Live-HTTP E2E Suites (15 suites, Serial)** | $(fmt "$S_LIVE_TESTS") |"
+            echo "| **11. Frontend Alignment Unit Tests (apps/web)** | $(fmt "$S_WEB_UNIT") |"
+            echo ""
+            echo "_Explicitly Excluded from PG16 CI (2/65 API suites — \`test:pg18\`): \`nestjs-appuser-connection.spec.ts\` and \`revision35-docker-postgres18.spec.ts\` require dedicated local Docker PostgreSQL 18 on port 5433._"
+            echo ""
+            echo "**Final Job Status:** \`${JOB_STATUS}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

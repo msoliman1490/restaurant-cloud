@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { eq, inArray, and } from 'drizzle-orm';
 import * as fs from 'fs';
 import * as path from 'path';
+import { cleanupTestTenants } from './helpers/cleanup-test-tenant';
 import {
   createDatabaseClient,
   DatabaseInstance,
@@ -114,26 +115,10 @@ describe('Financial Integrity, 10x Concurrency Idempotency & Draft Safety Audit 
     createdTenantIds.push(tenantId);
     createdUserIds.push(onboard.body.data.user.id);
 
-    // 2. Seed Cash Vault, Sales, and VAT Output accounts & Account Mappings inside RLS tenant context
+    // 2. Seed POS device, UOM, category & item inside RLS tenant context (COA & Account Mappings are auto-provisioned during onboard)
     await withTenantContext(
       { tenantId, userId: onboard.body.data.user.id, scopes: ['*'] } as any,
       async (tx) => {
-        const [cashAcc] = await tx.insert(chartOfAccounts).values({
-          tenantId, legalEntityId, accountCode: '1110', name: 'الصندوق', nameAr: 'الصندوق', nameEn: 'Cash Vault', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true,
-        }).returning();
-        const [salesAcc] = await tx.insert(chartOfAccounts).values({
-          tenantId, legalEntityId, accountCode: '4100', name: 'المبيعات', nameAr: 'المبيعات', nameEn: 'Sales Revenue', accountType: 'REVENUE', normalBalance: 'CREDIT', isPostable: true,
-        }).returning();
-        const [vatAcc] = await tx.insert(chartOfAccounts).values({
-          tenantId, legalEntityId, accountCode: '2130', name: 'ضريبة المخرجات', nameAr: 'ضريبة المخرجات', nameEn: 'VAT Output', accountType: 'LIABILITY', normalBalance: 'CREDIT', isPostable: true,
-        }).returning();
-
-        await tx.insert(accountMappings).values([
-          { tenantId, legalEntityId, mappingKey: 'CASH_VAULT', accountId: cashAcc!.id },
-          { tenantId, legalEntityId, mappingKey: 'SALES', accountId: salesAcc!.id },
-          { tenantId, legalEntityId, mappingKey: 'VAT_OUTPUT', accountId: vatAcc!.id },
-        ]);
-
         const [dev] = await tx.insert(devices).values({
           tenantId, legalEntityId, branchId, deviceCode: `POS-AUD-${uniqueSuffix}`, deviceName: 'Audit POS', deviceType: 'POS_TERMINAL',
         }).returning();
@@ -162,52 +147,19 @@ describe('Financial Integrity, 10x Concurrency Idempotency & Draft Safety Audit 
   }, 90000);
 
   afterAll(async () => {
-    if (db && createdTenantIds.length > 0) {
-      try {
-        await db.delete(payments).where(inArray(payments.tenantId, createdTenantIds));
-        await db.delete(orderLines).where(inArray(orderLines.tenantId, createdTenantIds));
-        await db.delete(salesOrders).where(inArray(salesOrders.tenantId, createdTenantIds));
-        await db.delete(posShifts).where(inArray(posShifts.tenantId, createdTenantIds));
-        await db.delete(purchaseRequestLines).where(inArray(purchaseRequestLines.tenantId, createdTenantIds));
-        await db.delete(purchaseRequests).where(inArray(purchaseRequests.tenantId, createdTenantIds));
-        await db.delete(journalLines).where(inArray(journalLines.tenantId, createdTenantIds));
-        await db.delete(journalEntries).where(inArray(journalEntries.tenantId, createdTenantIds));
-        await db.delete(accountMappings).where(inArray(accountMappings.tenantId, createdTenantIds));
-        await db.delete(chartOfAccounts).where(inArray(chartOfAccounts.tenantId, createdTenantIds));
-        await db.delete(idempotencyKeys).where(inArray(idempotencyKeys.tenantId, createdTenantIds));
-        await db.delete(items).where(inArray(items.tenantId, createdTenantIds));
-        await db.delete(categories).where(inArray(categories.tenantId, createdTenantIds));
-        await db.delete(unitsOfMeasure).where(inArray(unitsOfMeasure.tenantId, createdTenantIds));
-        await db.delete(devices).where(inArray(devices.tenantId, createdTenantIds));
-        await db.delete(pdplConsents).where(inArray(pdplConsents.tenantId, createdTenantIds));
-        await db.delete(onboardingProgress).where(inArray(onboardingProgress.tenantId, createdTenantIds));
-        await db.delete(tenantIndustryPacks).where(inArray(tenantIndustryPacks.tenantId, createdTenantIds));
-        await db.delete(tenantSubscriptions).where(inArray(tenantSubscriptions.tenantId, createdTenantIds));
-        await db.delete(auditLogs).where(inArray(auditLogs.tenantId, createdTenantIds));
-        await db.delete(warehouses).where(inArray(warehouses.tenantId, createdTenantIds));
-        await db.delete(branches).where(inArray(branches.tenantId, createdTenantIds));
-        await db.delete(legalEntities).where(inArray(legalEntities.tenantId, createdTenantIds));
-        await db.delete(groups).where(inArray(groups.tenantId, createdTenantIds));
-        const memberships = await db.select({ id: userMemberships.id }).from(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-        if (memberships.length > 0) {
-          await db.delete(membershipScopes).where(inArray(membershipScopes.membershipId, memberships.map((m) => m.id)));
-        }
-        await db.delete(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-        const tenantRoles = await db.select({ id: roles.id }).from(roles).where(inArray(roles.tenantId, createdTenantIds));
-        if (tenantRoles.length > 0) {
-          await db.delete(rolePermissions).where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
-        }
-        await db.delete(roles).where(inArray(roles.tenantId, createdTenantIds));
-        await db.delete(tenants).where(inArray(tenants.id, createdTenantIds));
-        if (createdUserIds.length > 0) {
-          await db.delete(users).where(inArray(users.id, createdUserIds));
-        }
-      } catch {
-        // Best-effort cleanup
-      }
+    if (db && withTenantContext && createdTenantIds.length > 0) {
+      await cleanupTestTenants({
+        db,
+        withTenantContext,
+        tenants: createdTenantIds.map((tId, i) => ({
+          tenantId: tId,
+          userId: createdUserIds[i] ?? createdUserIds[0] ?? '',
+        })),
+        userIds: createdUserIds,
+      });
     }
     if (sqlClient) await sqlClient.end();
-  }, 45000);
+  }, 60000);
 
   it('prevents double-submission on 10x concurrent POS orders & replays exact original order + balanced GL entry', async () => {
     const idempKey = `pos-10x-${uniqueSuffix}`;

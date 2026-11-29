@@ -146,7 +146,7 @@ export interface BusinessPartnerItem {
 export const AccountingView: React.FC = () => {
   const { activeLegalEntity, activeBranch } = useAuth();
   const { dir } = useLocale();
-  const legalEntityId = activeLegalEntity?.id || '00000000-0000-0000-0000-000000000001';
+  const legalEntityId = activeLegalEntity?.id || '';
 
   // Navigation & Theme
   const [activeTab, setActiveTab] = useState<'coa' | 'journals' | 'vouchers' | 'vaults_banks' | 'shifts' | 'settlements' | 'mappings' | 'reports'>('journals');
@@ -156,6 +156,7 @@ export const AccountingView: React.FC = () => {
   // Core Data States
   const [coaTree, setCoaTree] = useState<AccountNode[]>([]);
   const [flatAccounts, setFlatAccounts] = useState<AccountNode[]>([]);
+  const [controlAccountRoles, setControlAccountRoles] = useState<Record<string, 'CUSTOMER' | 'VENDOR'>>({});
   const [journals, setJournals] = useState<JournalEntryHeader[]>([]);
   const [vaults, setVaults] = useState<CashVault[]>([]);
   const [banks, setBanks] = useState<BankAccount[]>([]);
@@ -163,6 +164,7 @@ export const AccountingView: React.FC = () => {
   const [paymentVouchers, setPaymentVouchers] = useState<VoucherRecord[]>([]);
   const [partners, setPartners] = useState<BusinessPartnerItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Modal In-Place Error States
@@ -367,33 +369,61 @@ export const AccountingView: React.FC = () => {
     }
   }, []);
 
+  const loadControlMappings = useCallback(async () => {
+    if (!legalEntityId) return;
+    try {
+      const res = await apiClient.get<any>(`/accounting/account-mappings?legalEntityId=${legalEntityId}`);
+      const rows = Array.isArray(res) ? res : (res?.data || []);
+      const roleMap: Record<string, 'CUSTOMER' | 'VENDOR'> = {};
+      for (const m of rows) {
+        if (!m?.accountId) continue;
+        if (m.mappingKey === 'ACCOUNTS_RECEIVABLE') roleMap[m.accountId] = 'CUSTOMER';
+        if (m.mappingKey === 'ACCOUNTS_PAYABLE') roleMap[m.accountId] = 'VENDOR';
+      }
+      setControlAccountRoles(roleMap);
+    } catch {
+      setControlAccountRoles({});
+    }
+  }, [legalEntityId]);
+
+  const getControlRole = useCallback(
+    (accountId?: string, _accountCode?: string): 'CUSTOMER' | 'VENDOR' | '' => {
+      if (accountId && controlAccountRoles[accountId]) {
+        return controlAccountRoles[accountId];
+      }
+      return '';
+    },
+    [controlAccountRoles]
+  );
+
   const loadReports = useCallback(async () => {
+    if (!legalEntityId) return;
     try {
       const yearStart = new Date(new Date().getFullYear(), 0, 1).toISOString();
       const nowIso = new Date().toISOString();
       const [tb, inc, bs, vat] = await Promise.all([
-        apiClient.get<any>(`/accounting/trial-balance?legalEntityId=${legalEntityId}`).catch(() => null),
-        apiClient.get<any>(`/accounting/reports/income-statement?legalEntityId=${legalEntityId}`).catch(() => null),
-        apiClient.get<any>(`/accounting/reports/balance-sheet?legalEntityId=${legalEntityId}`).catch(() => null),
-        apiClient
-          .get<any>(
-            `/accounting/reports/vat-return?legalEntityId=${legalEntityId}&startDate=${encodeURIComponent(yearStart)}&endDate=${encodeURIComponent(nowIso)}`
-          )
-          .catch(() => null),
+        apiClient.get<any>(`/accounting/trial-balance?legalEntityId=${legalEntityId}`),
+        apiClient.get<any>(`/accounting/reports/income-statement?legalEntityId=${legalEntityId}`),
+        apiClient.get<any>(`/accounting/reports/balance-sheet?legalEntityId=${legalEntityId}`),
+        apiClient.get<any>(
+          `/accounting/reports/vat-return?legalEntityId=${legalEntityId}&startDate=${encodeURIComponent(yearStart)}&endDate=${encodeURIComponent(nowIso)}`
+        ),
       ]);
       setTrialBalanceData(tb);
       setIncomeStatementData(inc);
       setBalanceSheetData(bs);
       setVatReturnData(vat);
-    } catch (err) {
-      console.warn('Reports load error:', err);
+    } catch (err: any) {
+      toast.error(err?.message || 'تعذر تحميل القوائم المالية');
     }
-  }, [legalEntityId]);
+  }, [legalEntityId, toast]);
 
   const refreshAllData = useCallback(async () => {
+    if (!legalEntityId) return;
     setLoading(true);
     await Promise.all([
       loadChartOfAccounts(),
+      loadControlMappings(),
       loadJournalEntries(),
       loadVaultsAndBanks(),
       loadVouchers(),
@@ -401,7 +431,7 @@ export const AccountingView: React.FC = () => {
       loadReports(),
     ]);
     setLoading(false);
-  }, [loadChartOfAccounts, loadJournalEntries, loadVaultsAndBanks, loadVouchers, loadPartners, loadReports]);
+  }, [legalEntityId, loadChartOfAccounts, loadControlMappings, loadJournalEntries, loadVaultsAndBanks, loadVouchers, loadPartners, loadReports]);
 
   useEffect(() => {
     refreshAllData();
@@ -432,13 +462,13 @@ export const AccountingView: React.FC = () => {
       const d = parseFloat(l.debit || '0');
       const c = parseFloat(l.credit || '0');
       if (d === 0 && c === 0) return false;
-      // Control account partner requirement
-      if ((l.accountCode === '113000' || l.accountCode === '211000') && !l.partnerId) {
+      // Control account partner requirement (resolved dynamically from AccountMappingEngine)
+      if (getControlRole(l.accountId, l.accountCode) && !l.partnerId) {
         return false;
       }
     }
     return true;
-  }, [journalForm.lines, journalTotals.isBalanced]);
+  }, [journalForm.lines, journalTotals.isBalanced, getControlRole]);
 
   // Multi-line editor actions
   const openNewJournalDrawer = () => {
@@ -589,9 +619,7 @@ export const AccountingView: React.FC = () => {
     // Enter key navigation
     if (e.key === 'Enter') {
       e.preventDefault();
-      const isControl =
-        journalForm.lines[idx].accountCode === '113000' ||
-        journalForm.lines[idx].accountCode === '211000';
+      const isControl = Boolean(getControlRole(journalForm.lines[idx].accountId, journalForm.lines[idx].accountCode));
 
       if (fieldName === 'account') {
         const el = document.getElementById(`line-desc-${idx}`);
@@ -633,6 +661,7 @@ export const AccountingView: React.FC = () => {
 
   const handleLineAccountChange = (index: number, accountId: string) => {
     const acc = flatAccounts.find((a) => a.id === accountId);
+    const controlRole = getControlRole(accountId, acc?.accountCode);
     setJournalForm((prev) => {
       const updated = [...prev.lines];
       updated[index] = {
@@ -641,14 +670,16 @@ export const AccountingView: React.FC = () => {
         accountCode: acc?.accountCode || '',
         accountName: acc?.nameAr || acc?.name || '',
         isPostable: acc?.isPostable ?? true,
-        partnerId: acc?.accountCode === '113000' || acc?.accountCode === '211000' ? updated[index].partnerId : '',
-        partnerRole: acc?.accountCode === '113000' ? 'CUSTOMER' : acc?.accountCode === '211000' ? 'VENDOR' : '',
+        partnerId: controlRole ? updated[index].partnerId : '',
+        partnerRole: controlRole,
       };
       return { ...prev, lines: updated };
     });
   };
 
   const handleSaveJournal = async (targetStatus: 'DRAFT' | 'POSTED') => {
+    if (isSubmitting || !legalEntityId) return;
+    setIsSubmitting(true);
     try {
       setJournalModalError(null);
       if (targetStatus === 'POSTED' && !isPostingEligible) {
@@ -728,18 +759,25 @@ export const AccountingView: React.FC = () => {
       setIsJournalDrawerOpen(false);
       setEditingJournalId(null);
       setJournalModalError(null);
-      await loadJournalEntries();
-      await loadChartOfAccounts();
+      await Promise.all([
+        loadJournalEntries(),
+        loadChartOfAccounts(),
+        loadVaultsAndBanks(),
+        loadReports(),
+      ]);
     } catch (err: any) {
       const errMsg = err.message || 'فشل حفظ القيد';
       setJournalModalError(errMsg);
       toast.error(errMsg);
       setFeedbackMessage({ type: 'error', text: errMsg });
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
   const handleReverseJournal = async () => {
-    if (!reversalTargetEntry) return;
+    if (!reversalTargetEntry || isSubmitting) return;
+    setIsSubmitting(true);
     try {
       setReversalModalError(null);
       await apiClient.post('/accounting/journal-entries/reverse', {
@@ -753,13 +791,19 @@ export const AccountingView: React.FC = () => {
       setReversalTargetEntry(null);
       setReversalReason('');
       setReversalModalError(null);
-      await loadJournalEntries();
-      await loadChartOfAccounts();
+      await Promise.all([
+        loadJournalEntries(),
+        loadChartOfAccounts(),
+        loadVaultsAndBanks(),
+        loadReports(),
+      ]);
     } catch (err: any) {
       const errMsg = err.message || 'فشل عكس القيد';
       setReversalModalError(errMsg);
       toast.error(errMsg);
       setFeedbackMessage({ type: 'error', text: errMsg });
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -1424,16 +1468,22 @@ export const AccountingView: React.FC = () => {
                                     <button
                                       type="button"
                                       title="ترحيل المسودة"
+                                      disabled={isSubmitting}
                                       onClick={async () => {
+                                        if (isSubmitting) return;
+                                        if (!window.confirm(`هل أنت متأكد من ترحيل القيد #${j.journalNumber}؟ لا يمكن تعديل القيد بعد الترحيل.`)) return;
+                                        setIsSubmitting(true);
                                         try {
                                           await apiClient.post(`/accounting/journal-entries/${j.id}/post`, {});
                                           setFeedbackMessage({ type: 'success', text: `تم ترحيل القيد #${j.journalNumber} بنجاح` });
-                                          await loadJournalEntries();
+                                          await Promise.all([loadJournalEntries(), loadChartOfAccounts(), loadReports()]);
                                         } catch (err: any) {
                                           setFeedbackMessage({ type: 'error', text: err.message || 'فشل ترحيل المسودة' });
+                                        } finally {
+                                          setIsSubmitting(false);
                                         }
                                       }}
-                                      className="p-1.5 hover:bg-emerald-50 text-emerald-600 rounded transition"
+                                      className="p-1.5 hover:bg-emerald-50 text-emerald-600 disabled:opacity-50 rounded transition"
                                     >
                                       <CheckCircle2 className="w-4 h-4" />
                                     </button>
@@ -2162,7 +2212,7 @@ export const AccountingView: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-slate-800/40">
                       {journalForm.lines.map((line, idx) => {
-                        const isControlAcc = line.accountCode === '113000' || line.accountCode === '211000';
+                        const isControlAcc = Boolean(getControlRole(line.accountId, line.accountCode));
                         return (
                           <tr key={line.id} className="hover:bg-slate-50 transition">
                             <td className="py-2.5 px-3 text-center text-slate-500 font-mono">{idx + 1}</td>

@@ -32,6 +32,9 @@ import {
   stockTransferDiscrepancies,
   partnerBalances,
   businessPartners,
+  goodsReceipts,
+  goodsReceiptLines,
+  apInvoices,
   payments,
   salesOrders,
   settlementProviders,
@@ -338,7 +341,7 @@ export class ReconciliationService {
       const trConds = [
         eq(stockTransfers.tenantId, context.tenantId),
         eq(stockTransfers.legalEntityId, params.legalEntityId),
-        inArray(stockTransfers.status, ['DISPATCHED', 'PARTIALLY_RECEIVED', 'DISCREPANCY']),
+        inArray(stockTransfers.status, ['IN_TRANSIT', 'DISPATCHED', 'PARTIALLY_RECEIVED', 'DISCREPANCY']),
       ];
       if (params.branchId) {
         trConds.push(eq(stockTransfers.sourceBranchId, params.branchId));
@@ -539,12 +542,12 @@ export class ReconciliationService {
       }
     }
 
-    // 5. AR_CUSTOMERS
+    // 5. AR_CUSTOMERS (compare customerBalance to AR Control; unallocated receipts sit in CUSTOMER_ADVANCES)
     if (want(ReconciliationCategory.AR_CUSTOMERS)) {
       const arAcc = await this.resolveMappingAccount(tx, context.tenantId, params.legalEntityId, DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE, params.branchId);
       const [arRow] = await tx
         .select({
-          totalAr: sql<string>`COALESCE(SUM(CAST(${partnerBalances.customerBalance} AS NUMERIC) - CAST(${partnerBalances.customerUnallocatedReceipts} AS NUMERIC)), 0)::text`,
+          totalAr: sql<string>`COALESCE(SUM(CAST(${partnerBalances.customerBalance} AS NUMERIC)), 0)::text`,
         })
         .from(partnerBalances)
         .where(and(eq(partnerBalances.tenantId, context.tenantId), eq(partnerBalances.legalEntityId, params.legalEntityId)));
@@ -576,12 +579,12 @@ export class ReconciliationService {
       );
     }
 
-    // 6. AP_SUPPLIERS
+    // 6. AP_SUPPLIERS (compare vendorBalance to AP Control; unallocated payments sit in VENDOR_PREPAYMENTS)
     if (want(ReconciliationCategory.AP_SUPPLIERS)) {
       const apAcc = await this.resolveMappingAccount(tx, context.tenantId, params.legalEntityId, DefaultAccountMappingKey.ACCOUNTS_PAYABLE, params.branchId);
       const [apRow] = await tx
         .select({
-          totalAp: sql<string>`COALESCE(SUM(CAST(${partnerBalances.vendorBalance} AS NUMERIC) - CAST(${partnerBalances.vendorUnallocatedPayments} AS NUMERIC)), 0)::text`,
+          totalAp: sql<string>`COALESCE(SUM(CAST(${partnerBalances.vendorBalance} AS NUMERIC)), 0)::text`,
         })
         .from(partnerBalances)
         .where(and(eq(partnerBalances.tenantId, context.tenantId), eq(partnerBalances.legalEntityId, params.legalEntityId)));
@@ -608,6 +611,65 @@ export class ReconciliationService {
             ? 'فرق بين دفتر الموردين المساعد (partner_balances) وحساب الذمم الدائنة في الأستاذ العام'
             : null,
           referenceType: 'PARTNER_AP',
+          nowIso,
+        })
+      );
+    }
+
+    // 6b. GRNI (Goods Received Not Invoiced vs GL GRNI Control Account)
+    if (want(ReconciliationCategory.GRNI)) {
+      const grniAcc = await this.resolveMappingAccount(
+        tx,
+        context.tenantId,
+        params.legalEntityId,
+        DefaultAccountMappingKey.GRNI,
+        params.branchId
+      );
+
+      // Sum value of RECEIVED GRNs that do not yet have a POSTED/PARTIALLY_PAID/PAID AP invoice
+      const [grniRow] = await tx
+        .select({
+          totalUninvoiced: sql<string>`COALESCE(SUM(CAST(${goodsReceiptLines.receivedQty} AS NUMERIC) * CAST(${goodsReceiptLines.unitCost} AS NUMERIC)), 0)::text`,
+        })
+        .from(goodsReceiptLines)
+        .innerJoin(goodsReceipts, eq(goodsReceiptLines.receiptId, goodsReceipts.id))
+        .where(
+          and(
+            eq(goodsReceipts.tenantId, context.tenantId),
+            eq(goodsReceipts.legalEntityId, params.legalEntityId),
+            eq(goodsReceipts.status, 'RECEIVED'),
+            lte(goodsReceipts.receivedAt, asOfDate),
+            sql`NOT EXISTS (
+              SELECT 1 FROM ap_invoices ai
+              WHERE ai.tenant_id = ${goodsReceipts.tenantId}
+                AND ai.goods_receipt_id = ${goodsReceipts.id}
+                AND ai.status IN ('POSTED', 'PARTIALLY_PAID', 'PAID')
+            )`
+          )
+        );
+
+      const opGrni = parseFloat(grniRow?.totalUninvoiced ?? '0');
+      const glGrni = grniAcc
+        ? await this.getGlAccountBalance(tx, context.tenantId, params.legalEntityId, grniAcc.accountId, asOfDate, params.branchId, true)
+        : 0;
+
+      itemsList.push(
+        this.buildItem({
+          category: ReconciliationCategory.GRNI,
+          mappingKey: DefaultAccountMappingKey.GRNI,
+          account: grniAcc,
+          branchId: params.branchId ?? null,
+          entityId: params.legalEntityId,
+          entityName: 'بضاعة مستلمة غير مفوترة (GRNI vs GL)',
+          operationalBalance: opGrni,
+          glBalance: glGrni,
+          notConfigured: !grniAcc,
+          varianceSource: !grniAcc
+            ? 'حساب GRNI غير مربوط في ربط الحسابات'
+            : Math.abs(opGrni - glGrni) > 0.005
+            ? 'فرق بين قيمة سندات الاستلام غير المفوترة ورصيد حساب GRNI في الأستاذ العام'
+            : null,
+          referenceType: 'GRNI',
           nowIso,
         })
       );

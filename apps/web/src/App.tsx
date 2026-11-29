@@ -1,66 +1,71 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
 import { LocaleProvider, useLocale } from './context/LocaleContext';
 import { Sidebar, NavTab } from './components/Sidebar';
 import { Navbar } from './components/Navbar';
-import { DashboardView } from './components/DashboardView';
-import { CatalogView } from './components/CatalogView';
-import { InventoryView } from './components/InventoryView';
-import { TransfersView } from './components/TransfersView';
-import { PurchasingView } from './components/PurchasingView';
-import { ProductionView } from './components/ProductionView';
-import { DiningView } from './components/DiningView';
-import { AccountingView } from './components/AccountingView';
-import { ReconciliationReportingView } from './components/ReconciliationReportingView';
-import { PeriodClosingView } from './components/PeriodClosingView';
-import { ZatcaV2View } from './components/ZatcaV2View';
-import { PosView } from './components/PosView';
-import { IndustryPacksView } from './components/IndustryPacksView';
-import { CompaniesView } from './components/CompaniesView';
-import { UsersView } from './components/UsersView';
-import { HrEmployeesView } from './components/HrEmployeesView';
-import { DeliveryView } from './components/DeliveryView';
-import { RolesView } from './components/RolesView';
-import { SettingsView } from './components/SettingsView';
-import { AuditLogsView } from './components/AuditLogsView';
 import { LoginView } from './components/LoginView';
-import { OnboardingWizardView } from './components/OnboardingWizardView';
-import { SubscriptionBillingView } from './components/SubscriptionBillingView';
-import { SuperAdminView } from './components/SuperAdminView';
-import { BusinessPartnersDirectoryView } from './components/BusinessPartnersDirectoryView';
 import { CommandPalette, CommandItem } from './components/ui/CommandPalette';
 import { KeyboardShortcutsModal } from './components/ui/KeyboardShortcutsModal';
-import { Loader2 } from 'lucide-react';
+import { NAVIGATION_GROUPS, canAccessNavItem, findNavItem } from './config/navigation';
+import { Loader2, ShieldAlert } from 'lucide-react';
+
+// Route-level code splitting to keep initial SPA bundle fast and lightweight
+const DashboardView = lazy(() => import('./components/DashboardView').then((m) => ({ default: m.DashboardView })));
+const CatalogView = lazy(() => import('./components/CatalogView').then((m) => ({ default: m.CatalogView })));
+const InventoryView = lazy(() => import('./components/InventoryView').then((m) => ({ default: m.InventoryView })));
+const TransfersView = lazy(() => import('./components/TransfersView').then((m) => ({ default: m.TransfersView })));
+const PurchasingView = lazy(() => import('./components/PurchasingView').then((m) => ({ default: m.PurchasingView })));
+const ProductionView = lazy(() => import('./components/ProductionView').then((m) => ({ default: m.ProductionView })));
+const DiningView = lazy(() => import('./components/DiningView').then((m) => ({ default: m.DiningView })));
+const AccountingView = lazy(() => import('./components/AccountingView').then((m) => ({ default: m.AccountingView })));
+const ReconciliationReportingView = lazy(() =>
+  import('./components/ReconciliationReportingView').then((m) => ({ default: m.ReconciliationReportingView }))
+);
+const PeriodClosingView = lazy(() => import('./components/PeriodClosingView').then((m) => ({ default: m.PeriodClosingView })));
+const ZatcaV2View = lazy(() => import('./components/ZatcaV2View').then((m) => ({ default: m.ZatcaV2View })));
+const PosView = lazy(() => import('./components/PosView').then((m) => ({ default: m.PosView })));
+const IndustryPacksView = lazy(() => import('./components/IndustryPacksView').then((m) => ({ default: m.IndustryPacksView })));
+const CompaniesView = lazy(() => import('./components/CompaniesView').then((m) => ({ default: m.CompaniesView })));
+const CompanyReadinessView = lazy(() => import('./components/CompanyReadinessView').then((m) => ({ default: m.CompanyReadinessView })));
+const UsersView = lazy(() => import('./components/UsersView').then((m) => ({ default: m.UsersView })));
+const HrEmployeesView = lazy(() => import('./components/HrEmployeesView').then((m) => ({ default: m.HrEmployeesView })));
+const DeliveryView = lazy(() => import('./components/DeliveryView').then((m) => ({ default: m.DeliveryView })));
+const RolesView = lazy(() => import('./components/RolesView').then((m) => ({ default: m.RolesView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const AuditLogsView = lazy(() => import('./components/AuditLogsView').then((m) => ({ default: m.AuditLogsView })));
+const OnboardingWizardView = lazy(() => import('./components/OnboardingWizardView').then((m) => ({ default: m.OnboardingWizardView })));
+const SubscriptionBillingView = lazy(() =>
+  import('./components/SubscriptionBillingView').then((m) => ({ default: m.SubscriptionBillingView }))
+);
+const SuperAdminView = lazy(() => import('./components/SuperAdminView').then((m) => ({ default: m.SuperAdminView })));
+const BusinessPartnersDirectoryView = lazy(() =>
+  import('./components/BusinessPartnersDirectoryView').then((m) => ({ default: m.BusinessPartnersDirectoryView }))
+);
 
 export { useLocale };
 export type { AppLocale as Locale } from './context/LocaleContext';
 
-const COMMAND_ITEMS: CommandItem[] = [
-  { id: 'dashboard', labelAr: 'لوحة التحكم', labelEn: 'Dashboard', groupAr: 'العمليات اليومية', groupEn: 'Operations' },
-  { id: 'pos', labelAr: 'نقاط البيع والكاشير (POS)', labelEn: 'Point of Sale (POS)', groupAr: 'العمليات اليومية', groupEn: 'Operations', shortcut: 'POS' },
-  { id: 'catalog', labelAr: 'قائمة المنتجات والتسعير', labelEn: 'Catalog & Pricing', groupAr: 'العمليات اليومية', groupEn: 'Operations' },
-  { id: 'dining', labelAr: 'إدارة الصالة والطاولات', labelEn: 'Dining & Tables', groupAr: 'العمليات اليومية', groupEn: 'Operations' },
-  { id: 'delivery', labelAr: 'التوصيل والسائقون', labelEn: 'Delivery & Drivers', groupAr: 'العمليات اليومية', groupEn: 'Operations' },
-  { id: 'inventory', labelAr: 'أرصدة المخزون والتكلفة', labelEn: 'Inventory & Costing', groupAr: 'سلسلة الإمداد', groupEn: 'Supply Chain' },
-  { id: 'transfers', labelAr: 'التحويلات بين الفروع', labelEn: 'Inter-Branch Transfers', groupAr: 'سلسلة الإمداد', groupEn: 'Supply Chain' },
-  { id: 'purchasing', labelAr: 'المشتريات وسلاسل الإمداد', labelEn: 'Purchasing & Suppliers', groupAr: 'سلسلة الإمداد', groupEn: 'Supply Chain' },
-  { id: 'production', labelAr: 'الإنتاج والوصفات (BOM)', labelEn: 'Production & Recipes', groupAr: 'سلسلة الإمداد', groupEn: 'Supply Chain' },
-  { id: 'accounting', labelAr: 'المحاسبة ودفتر الأستاذ', labelEn: 'Accounting & GL', groupAr: 'المالية والامتثال', groupEn: 'Finance & Compliance' },
-  { id: 'reconciliation', labelAr: 'المصالحات والتقارير المالية', labelEn: 'Reconciliation & Reports', groupAr: 'المالية والامتثال', groupEn: 'Finance & Compliance' },
-  { id: 'period-closing', labelAr: 'إقفال الفترات المالية', labelEn: 'Period Closing', groupAr: 'المالية والامتثال', groupEn: 'Finance & Compliance' },
-  { id: 'zatca-v2', labelAr: 'الفوترة الإلكترونية ZATCA', labelEn: 'ZATCA E-Invoicing', groupAr: 'التكامل والامتثال', groupEn: 'Integrations & Compliance' },
-  { id: 'entities', labelAr: 'الشركات والفروع والعنوان الوطني', labelEn: 'Legal Entities & National Address', groupAr: 'الحوكمة والإدارة', groupEn: 'Governance' },
-  { id: 'users', labelAr: 'المستخدمون', labelEn: 'Users', groupAr: 'الحوكمة والإدارة', groupEn: 'Governance' },
-  { id: 'roles', labelAr: 'الأدوار والصلاحيات', labelEn: 'Roles & Permissions', groupAr: 'الحوكمة والإدارة', groupEn: 'Governance' },
-  { id: 'hr', labelAr: 'الموارد البشرية والرواتب', labelEn: 'HR & Payroll', groupAr: 'الحوكمة والإدارة', groupEn: 'Governance' },
-  { id: 'industries', labelAr: 'باقات الأنشطة', labelEn: 'Industry Packs', groupAr: 'الحوكمة والإدارة', groupEn: 'Governance' },
-  { id: 'audit', labelAr: 'سجل التدقيق', labelEn: 'Audit Logs', groupAr: 'الحوكمة والإدارة', groupEn: 'Governance' },
-  { id: 'settings', labelAr: 'الإعدادات والتكاملات', labelEn: 'Settings & Integrations', groupAr: 'الحوكمة والإدارة', groupEn: 'Governance' },
-];
+const ViewFallback: React.FC<{ locale: 'ar' | 'en' }> = ({ locale }) => (
+  <div className="min-h-[320px] flex flex-col items-center justify-center text-slate-500 gap-3">
+    <Loader2 className="w-7 h-7 text-emerald-600 animate-spin" />
+    <span className="text-sm">{locale === 'en' ? 'Loading module...' : 'جارٍ تحميل الوحدة...'}</span>
+  </div>
+);
 
 const AppContent: React.FC = () => {
-  const { user, isAuthenticated, isLoading } = useAuth();
+  const {
+    user,
+    role,
+    permissions,
+    activeTenant,
+    activeLegalEntity,
+    activeBranch,
+    contextVersion,
+    hasPermission,
+    isAuthenticated,
+    isLoading,
+  } = useAuth();
   const { locale, dir, toggleLocale } = useLocale();
   const [currentTab, setCurrentTab] = useState<NavTab>('dashboard');
   const [isPosFullscreen, setIsPosFullscreen] = useState(false);
@@ -68,6 +73,44 @@ const AppContent: React.FC = () => {
   const [activeIndustries, setActiveIndustries] = useState<string[]>(['RESTAURANT', 'CAFE']);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+
+  const isCashierOnly = role?.name === 'CASHIER';
+
+  const navAccessCtx = useMemo(
+    () => ({
+      isPlatformAdmin: user?.isPlatformAdmin,
+      isCashierOnly,
+      activeIndustries,
+      hasPermission,
+    }),
+    [activeIndustries, hasPermission, isCashierOnly, user?.isPlatformAdmin]
+  );
+
+  // Derive CommandPalette items strictly from authorized NAVIGATION_GROUPS (zero RBAC bypass, zero duplication)
+  const authorizedCommandItems: CommandItem[] = useMemo(() => {
+    const items: CommandItem[] = [];
+    for (const group of NAVIGATION_GROUPS) {
+      for (const item of group.items) {
+        if (canAccessNavItem(item, navAccessCtx)) {
+          items.push({
+            id: item.id,
+            labelAr: item.labelAr,
+            labelEn: item.labelEn,
+            groupAr: group.titleAr,
+            groupEn: group.titleEn,
+            shortcut: item.id === 'pos' ? 'POS' : undefined,
+          });
+        }
+      }
+    }
+    return items;
+  }, [navAccessCtx, permissions, role?.name]);
+
+  const activeNavItem = findNavItem(currentTab);
+  const canAccessCurrentTab = activeNavItem ? canAccessNavItem(activeNavItem, navAccessCtx) : false;
+
+  // Context key ensures switching company/branch immediately unmounts stale forms & modals
+  const contextKey = `${activeTenant?.id ?? 'none'}:${activeLegalEntity?.id ?? 'none'}:${activeBranch?.id ?? 'none'}:${contextVersion}`;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -120,10 +163,13 @@ const AppContent: React.FC = () => {
           className="min-h-screen bg-slate-950 text-slate-100 font-sans antialiased p-4 md:p-6 lg:p-8"
           dir={dir}
         >
-          <PosView
-            isFullscreen={true}
-            onToggleFullscreen={() => setIsPosFullscreen(false)}
-          />
+          <Suspense fallback={<ViewFallback locale={locale} />}>
+            <PosView
+              key={contextKey}
+              isFullscreen={true}
+              onToggleFullscreen={() => setIsPosFullscreen(false)}
+            />
+          </Suspense>
         </div>
       ) : (
         <div
@@ -149,57 +195,89 @@ const AppContent: React.FC = () => {
             />
 
             <main className="flex-1 p-4 md:p-6 lg:p-8 overflow-y-auto">
-              <div className="max-w-7xl mx-auto w-full">
-                {currentTab === 'dashboard' && (
-                  <DashboardView
-                    onNavigateToCatalog={() => setCurrentTab('catalog')}
-                    onNavigateToInventory={() => setCurrentTab('inventory')}
-                    onNavigateTab={setCurrentTab}
-                    locale={locale}
-                  />
-                )}
-                {currentTab === 'pos' && (
-                  <PosView
-                    isFullscreen={false}
-                    onToggleFullscreen={() => setIsPosFullscreen(true)}
-                  />
-                )}
-                {currentTab === 'catalog' && <CatalogView />}
-                {currentTab === 'customers' && <BusinessPartnersDirectoryView mode="CUSTOMER" />}
-                {currentTab === 'inventory' && <InventoryView />}
-                {currentTab === 'transfers' && <TransfersView />}
-                {currentTab === 'purchasing' && <PurchasingView />}
-                {currentTab === 'suppliers' && <BusinessPartnersDirectoryView mode="VENDOR" />}
-                {currentTab === 'production' && <ProductionView />}
-                {currentTab === 'dining' && <DiningView />}
-                {currentTab === 'accounting' && <AccountingView />}
-                {currentTab === 'reconciliation' && <ReconciliationReportingView />}
-                {currentTab === 'period-closing' && <PeriodClosingView />}
-                {currentTab === 'zatca-v2' && <ZatcaV2View />}
-                {currentTab === 'industries' && (
-                  <IndustryPacksView
-                    activeIndustries={activeIndustries}
-                    onToggleIndustry={handleToggleIndustry}
-                  />
-                )}
-                {currentTab === 'entities' && <CompaniesView />}
-                {currentTab === 'users' && <UsersView />}
-                {currentTab === 'hr' && <HrEmployeesView />}
-                {currentTab === 'delivery' && <DeliveryView />}
-                {currentTab === 'roles' && <RolesView />}
-                {currentTab === 'settings' && <SettingsView />}
-                {currentTab === 'audit' && <AuditLogsView />}
-                {currentTab === 'onboarding' && (
-                  <OnboardingWizardView
-                    locale={locale}
-                    onNavigate={(tab) => setCurrentTab(tab)}
-                  />
-                )}
-                {currentTab === 'subscription' && (
-                  <SubscriptionBillingView locale={locale} />
-                )}
-                {currentTab === 'super-admin' && user?.isPlatformAdmin && (
-                  <SuperAdminView locale={locale} />
+              <div className="max-w-7xl mx-auto w-full" key={contextKey}>
+                {!canAccessCurrentTab ? (
+                  <div className="bg-white border border-rose-200 rounded-2xl p-8 max-w-lg mx-auto my-12 text-center shadow-sm">
+                    <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-4">
+                      <ShieldAlert className="w-6 h-6" />
+                    </div>
+                    <h2 className="text-lg font-bold text-slate-900 mb-2">
+                      {locale === 'en' ? 'Access Denied' : 'غير مصرح بالوصول'}
+                    </h2>
+                    <p className="text-sm text-slate-600 mb-6">
+                      {locale === 'en'
+                        ? 'Your current role does not have permission to access this module.'
+                        : 'لا يملك دورك الحالي الصلاحيات المطلوبة للوصول إلى هذه الوحدة.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setCurrentTab(isCashierOnly ? 'pos' : 'dashboard')}
+                      className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 transition-colors cursor-pointer"
+                    >
+                      {locale === 'en'
+                        ? isCashierOnly
+                          ? 'Go to POS'
+                          : 'Back to Dashboard'
+                        : isCashierOnly
+                        ? 'العودة إلى نقطة البيع'
+                        : 'العودة إلى لوحة التحكم'}
+                    </button>
+                  </div>
+                ) : (
+                  <Suspense fallback={<ViewFallback locale={locale} />}>
+                    {currentTab === 'dashboard' && (
+                      <DashboardView
+                        onNavigateToCatalog={() => setCurrentTab('catalog')}
+                        onNavigateToInventory={() => setCurrentTab('inventory')}
+                        onNavigateTab={setCurrentTab}
+                        locale={locale}
+                      />
+                    )}
+                    {currentTab === 'pos' && (
+                      <PosView
+                        isFullscreen={false}
+                        onToggleFullscreen={() => setIsPosFullscreen(true)}
+                      />
+                    )}
+                    {currentTab === 'catalog' && <CatalogView />}
+                    {currentTab === 'customers' && <BusinessPartnersDirectoryView mode="CUSTOMER" />}
+                    {currentTab === 'inventory' && <InventoryView />}
+                    {currentTab === 'transfers' && <TransfersView legalEntityId={activeLegalEntity?.id} />}
+                    {currentTab === 'purchasing' && <PurchasingView />}
+                    {currentTab === 'suppliers' && <BusinessPartnersDirectoryView mode="VENDOR" />}
+                    {currentTab === 'production' && <ProductionView />}
+                    {currentTab === 'dining' && <DiningView />}
+                    {currentTab === 'accounting' && <AccountingView />}
+                    {currentTab === 'reconciliation' && <ReconciliationReportingView />}
+                    {currentTab === 'period-closing' && <PeriodClosingView />}
+                    {currentTab === 'zatca-v2' && <ZatcaV2View />}
+                    {currentTab === 'industries' && (
+                      <IndustryPacksView
+                        activeIndustries={activeIndustries}
+                        onToggleIndustry={handleToggleIndustry}
+                      />
+                    )}
+                    {currentTab === 'entities' && <CompaniesView />}
+                    {currentTab === 'company-readiness' && <CompanyReadinessView />}
+                    {currentTab === 'users' && <UsersView />}
+                    {currentTab === 'hr' && <HrEmployeesView />}
+                    {currentTab === 'delivery' && <DeliveryView />}
+                    {currentTab === 'roles' && <RolesView />}
+                    {currentTab === 'settings' && <SettingsView />}
+                    {currentTab === 'audit' && <AuditLogsView />}
+                    {currentTab === 'onboarding' && (
+                      <OnboardingWizardView
+                        locale={locale}
+                        onNavigate={(tab) => setCurrentTab(tab)}
+                      />
+                    )}
+                    {currentTab === 'subscription' && (
+                      <SubscriptionBillingView locale={locale} />
+                    )}
+                    {currentTab === 'super-admin' && user?.isPlatformAdmin && (
+                      <SuperAdminView locale={locale} />
+                    )}
+                  </Suspense>
                 )}
               </div>
             </main>
@@ -210,7 +288,7 @@ const AppContent: React.FC = () => {
       <CommandPalette
         isOpen={showCommandPalette}
         onClose={() => setShowCommandPalette(false)}
-        items={COMMAND_ITEMS}
+        items={authorizedCommandItems}
         onSelect={(id) => setCurrentTab(id as NavTab)}
       />
       <KeyboardShortcutsModal

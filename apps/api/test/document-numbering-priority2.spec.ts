@@ -185,41 +185,24 @@ describe('Priority 2 — Document Numbering Integration: Final Acceptance Audit 
       }).returning();
       supplierId = sup!.id;
 
-      await tx.insert(fiscalPeriods).values({
-        tenantId, legalEntityId, periodName: '2026-P2',
-        startDate: new Date('2026-01-01T00:00:00Z'), endDate: new Date('2026-12-31T23:59:59Z'), status: 'OPEN',
-      });
+      // Reuse auto-provisioned fiscal periods, COA (47 accounts), and account mappings (33 keys) from CompanyInitializationService
+      const coaRows = await tx
+        .select()
+        .from(chartOfAccounts)
+        .where(and(eq(chartOfAccounts.tenantId, tenantId), eq(chartOfAccounts.legalEntityId, legalEntityId)));
+      const byCode = new Map(coaRows.map((c) => [c.accountCode, c.id]));
 
-      const coaRows = await tx.insert(chartOfAccounts).values([
-        { tenantId, legalEntityId, accountCode: '1110', name: 'النقدية', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true },
-        { tenantId, legalEntityId, accountCode: '4100', name: 'المبيعات', accountType: 'REVENUE', normalBalance: 'CREDIT', isPostable: true },
-        { tenantId, legalEntityId, accountCode: '2120', name: 'ضريبة المخرجات', accountType: 'LIABILITY', normalBalance: 'CREDIT', isPostable: true },
-        { tenantId, legalEntityId, accountCode: '1125', name: 'ضريبة المدخلات', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true },
-        { tenantId, legalEntityId, accountCode: '1130', name: 'المخزون', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true },
-        { tenantId, legalEntityId, accountCode: '5100', name: 'تكلفة المبيعات', accountType: 'EXPENSE', normalBalance: 'DEBIT', isPostable: true },
-        { tenantId, legalEntityId, accountCode: '2110', name: 'الموردون', accountType: 'LIABILITY', normalBalance: 'CREDIT', isPostable: true },
-        { tenantId, legalEntityId, accountCode: '5200', name: 'مصروفات عامة', accountType: 'EXPENSE', normalBalance: 'DEBIT', isPostable: true },
-      ]).returning();
-
-      cashAccId = coaRows[0]!.id;
-      salesAccId = coaRows[1]!.id;
-      vatOutAccId = coaRows[2]!.id;
-      vatInAccId = coaRows[3]!.id;
-      invAccId = coaRows[4]!.id;
-      cogsAccId = coaRows[5]!.id;
-      apAccId = coaRows[6]!.id;
-      expenseAccId = coaRows[7]!.id;
-
-      await tx.insert(accountMappings).values([
-        { tenantId, legalEntityId, mappingKey: 'CASH_VAULT', accountId: cashAccId },
-        { tenantId, legalEntityId, mappingKey: 'SALES', accountId: salesAccId },
-        { tenantId, legalEntityId, mappingKey: 'VAT_OUTPUT', accountId: vatOutAccId },
-        { tenantId, legalEntityId, mappingKey: 'VAT_INPUT', accountId: vatInAccId },
-        { tenantId, legalEntityId, mappingKey: 'INVENTORY', accountId: invAccId },
-        { tenantId, legalEntityId, mappingKey: 'COGS', accountId: cogsAccId },
-        { tenantId, legalEntityId, mappingKey: 'ACCOUNTS_PAYABLE', accountId: apAccId },
-        { tenantId, legalEntityId, mappingKey: 'SALES_RETURNS', accountId: salesAccId },
-      ]);
+      cashAccId = byCode.get('111100')!;
+      salesAccId = byCode.get('411000')!;
+      vatOutAccId = byCode.get('211200')!;
+      vatInAccId = byCode.get('114200')!;
+      invAccId = byCode.get('112000')!;
+      cogsAccId = byCode.get('511000')!;
+      apAccId = byCode.get('211100')!;
+      expenseAccId = byCode.get('519000')!;
+      expect(cashAccId).toBeTruthy();
+      expect(salesAccId).toBeTruthy();
+      expect(expenseAccId).toBeTruthy();
 
       const [v] = await tx.insert(cashVaults).values({
         tenantId, legalEntityId, branchId, code: 'VLT-1', nameAr: 'الخزينة الرئيسية',
@@ -271,9 +254,7 @@ describe('Priority 2 — Document Numbering Integration: Final Acceptance Audit 
         await tx.delete(categories).where(eq(categories.tenantId, tId));
         await tx.delete(warehouses).where(eq(warehouses.tenantId, tId));
         await tx.delete(branches).where(eq(branches.tenantId, tId));
-        await tx.delete(legalEntities).where(eq(legalEntities.tenantId, tId));
-        await tx.delete(groups).where(eq(groups.tenantId, tId));
-        await tx.delete(auditLogs).where(eq(auditLogs.tenantId, tId));
+        // Note: audit_logs is append-only (prevent_audit_log_modification trigger); never DELETE it inside Phase 1 tx.
         await tx.delete(onboardingProgress).where(eq(onboardingProgress.tenantId, tId));
         await tx.delete(pdplConsents).where(eq(pdplConsents.tenantId, tId));
         await tx.delete(tenantIndustryPacks).where(eq(tenantIndustryPacks.tenantId, tId));
@@ -288,8 +269,11 @@ describe('Priority 2 — Document Numbering Integration: Final Acceptance Audit 
           await tx.delete(rolePermissions).where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
         }
         await tx.delete(roles).where(eq(roles.tenantId, tId));
-        await tx.delete(tenants).where(eq(tenants.id, tId));
       });
+      // Phase 2: Best-effort isolated parent-shell deletes
+      try { await db.delete(legalEntities).where(eq(legalEntities.tenantId, tId)); } catch {}
+      try { await db.delete(groups).where(eq(groups.tenantId, tId)); } catch {}
+      try { await db.delete(tenants).where(eq(tenants.id, tId)); } catch {}
     }
       if (createdUserIds.length > 0) {
         await db.delete(users).where(inArray(users.id, createdUserIds));

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { eq, inArray, and } from 'drizzle-orm';
 import * as fs from 'fs';
 import * as path from 'path';
+import { cleanupTestTenants } from './helpers/cleanup-test-tenant';
 import {
   createDatabaseClient,
   DatabaseInstance,
@@ -120,39 +121,7 @@ describe('Priority 1 Gap Closure: DB Idempotency, Server-Side Drafts & Rollback 
     createdUserIds.push(userId);
 
     await withTenantContext({ tenantId, userId, scopes: ['*'] } as any, async (tx) => {
-      const [cashAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId, legalEntityId, accountCode: '1110', name: 'الصندوق', nameAr: 'الصندوق', nameEn: 'Cash', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true,
-      }).returning();
-      const [invAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId, legalEntityId, accountCode: '1140', name: 'المخزون', nameAr: 'المخزون', nameEn: 'Inventory', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true,
-      }).returning();
-      const [apAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId, legalEntityId, accountCode: '2110', name: 'الدائنون', nameAr: 'الدائنون', nameEn: 'AP', accountType: 'LIABILITY', normalBalance: 'CREDIT', isPostable: true,
-      }).returning();
-      const [vatInAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId, legalEntityId, accountCode: '1150', name: 'ضريبة المدخلات', nameAr: 'ضريبة المدخلات', nameEn: 'VAT Input', accountType: 'ASSET', normalBalance: 'DEBIT', isPostable: true,
-      }).returning();
-      const [salesAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId, legalEntityId, accountCode: '4100', name: 'المبيعات', nameAr: 'المبيعات', nameEn: 'Sales', accountType: 'REVENUE', normalBalance: 'CREDIT', isPostable: true,
-      }).returning();
-      const [vatOutAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId, legalEntityId, accountCode: '2130', name: 'ضريبة المخرجات', nameAr: 'ضريبة المخرجات', nameEn: 'VAT Output', accountType: 'LIABILITY', normalBalance: 'CREDIT', isPostable: true,
-      }).returning();
-      const [expAcc] = await tx.insert(chartOfAccounts).values({
-        tenantId, legalEntityId, accountCode: '5100', name: 'مصروفات', nameAr: 'مصروفات', nameEn: 'Expenses', accountType: 'EXPENSE', normalBalance: 'DEBIT', isPostable: true,
-      }).returning();
-
-      await tx.insert(accountMappings).values([
-        { tenantId, legalEntityId, mappingKey: 'CASH_VAULT', accountId: cashAcc!.id },
-        { tenantId, legalEntityId, mappingKey: 'INVENTORY', accountId: invAcc!.id },
-        { tenantId, legalEntityId, mappingKey: 'ACCOUNTS_PAYABLE', accountId: apAcc!.id },
-        { tenantId, legalEntityId, mappingKey: 'VAT_INPUT', accountId: vatInAcc!.id },
-        { tenantId, legalEntityId, mappingKey: 'SALES', accountId: salesAcc!.id },
-        { tenantId, legalEntityId, mappingKey: 'VAT_OUTPUT', accountId: vatOutAcc!.id },
-        { tenantId, legalEntityId, mappingKey: 'GENERAL_EXPENSE', accountId: expAcc!.id },
-        { tenantId, legalEntityId, mappingKey: 'BANK', accountId: cashAcc!.id },
-      ]);
-
+      // COA (47 accounts), Account Mappings (33 keys), and Fiscal Periods (12) are auto-provisioned during onboardTenant.
       const [dev] = await tx.insert(devices).values({
         tenantId, legalEntityId, branchId, deviceCode: `POS-P1-${uniqueSuffix}`, deviceName: 'P1 POS', deviceType: 'POS_TERMINAL',
       }).returning();
@@ -185,56 +154,19 @@ describe('Priority 1 Gap Closure: DB Idempotency, Server-Side Drafts & Rollback 
   }, 90000);
 
   afterAll(async () => {
-    if (db && createdTenantIds.length > 0) {
-      try {
-        await db.delete(supplierPayments).where(inArray(supplierPayments.tenantId, createdTenantIds));
-        await db.delete(supplierInvoiceLines).where(inArray(supplierInvoiceLines.tenantId, createdTenantIds));
-        await db.delete(supplierInvoices).where(inArray(supplierInvoices.tenantId, createdTenantIds));
-        await db.delete(suppliers).where(inArray(suppliers.tenantId, createdTenantIds));
-        await db.delete(payments).where(inArray(payments.tenantId, createdTenantIds));
-        await db.delete(orderLines).where(inArray(orderLines.tenantId, createdTenantIds));
-        await db.delete(salesOrders).where(inArray(salesOrders.tenantId, createdTenantIds));
-        await db.delete(posShifts).where(inArray(posShifts.tenantId, createdTenantIds));
-        await db.delete(purchaseRequestLines).where(inArray(purchaseRequestLines.tenantId, createdTenantIds));
-        await db.delete(purchaseRequests).where(inArray(purchaseRequests.tenantId, createdTenantIds));
-        await db.delete(journalLines).where(inArray(journalLines.tenantId, createdTenantIds));
-        await db.delete(journalEntries).where(inArray(journalEntries.tenantId, createdTenantIds));
-        await db.delete(accountMappings).where(inArray(accountMappings.tenantId, createdTenantIds));
-        await db.delete(chartOfAccounts).where(inArray(chartOfAccounts.tenantId, createdTenantIds));
-        await db.delete(idempotencyKeys).where(inArray(idempotencyKeys.tenantId, createdTenantIds));
-        await db.delete(items).where(inArray(items.tenantId, createdTenantIds));
-        await db.delete(categories).where(inArray(categories.tenantId, createdTenantIds));
-        await db.delete(unitsOfMeasure).where(inArray(unitsOfMeasure.tenantId, createdTenantIds));
-        await db.delete(devices).where(inArray(devices.tenantId, createdTenantIds));
-        await db.delete(pdplConsents).where(inArray(pdplConsents.tenantId, createdTenantIds));
-        await db.delete(onboardingProgress).where(inArray(onboardingProgress.tenantId, createdTenantIds));
-        await db.delete(tenantIndustryPacks).where(inArray(tenantIndustryPacks.tenantId, createdTenantIds));
-        await db.delete(tenantSubscriptions).where(inArray(tenantSubscriptions.tenantId, createdTenantIds));
-        await db.delete(auditLogs).where(inArray(auditLogs.tenantId, createdTenantIds));
-        await db.delete(warehouses).where(inArray(warehouses.tenantId, createdTenantIds));
-        await db.delete(branches).where(inArray(branches.tenantId, createdTenantIds));
-        await db.delete(legalEntities).where(inArray(legalEntities.tenantId, createdTenantIds));
-        await db.delete(groups).where(inArray(groups.tenantId, createdTenantIds));
-        const memberships = await db.select({ id: userMemberships.id }).from(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-        if (memberships.length > 0) {
-          await db.delete(membershipScopes).where(inArray(membershipScopes.membershipId, memberships.map((m) => m.id)));
-        }
-        await db.delete(userMemberships).where(inArray(userMemberships.tenantId, createdTenantIds));
-        const tenantRoles = await db.select({ id: roles.id }).from(roles).where(inArray(roles.tenantId, createdTenantIds));
-        if (tenantRoles.length > 0) {
-          await db.delete(rolePermissions).where(inArray(rolePermissions.roleId, tenantRoles.map((r) => r.id)));
-        }
-        await db.delete(roles).where(inArray(roles.tenantId, createdTenantIds));
-        await db.delete(tenants).where(inArray(tenants.id, createdTenantIds));
-        if (createdUserIds.length > 0) {
-          await db.delete(users).where(inArray(users.id, createdUserIds));
-        }
-      } catch {
-        // Best-effort cleanup
-      }
+    if (db && withTenantContext && createdTenantIds.length > 0) {
+      await cleanupTestTenants({
+        db,
+        withTenantContext,
+        tenants: createdTenantIds.map((tId, i) => ({
+          tenantId: tId,
+          userId: createdUserIds[i] ?? createdUserIds[0] ?? '',
+        })),
+        userIds: createdUserIds,
+      });
     }
     if (sqlClient) await sqlClient.end();
-  }, 45000);
+  }, 60000);
 
   it('verifies all 7 partial unique idempotency indexes from 0035 & strict Idempotency-Key policy', async () => {
     const idxRows = await sqlClient`
@@ -386,7 +318,7 @@ describe('Priority 1 Gap Closure: DB Idempotency, Server-Side Drafts & Rollback 
   }, 30000);
 
   it('injects mid-transaction GL failure after payment insert and proves complete DB Rollback (0 orphan rows)', async () => {
-    // Delete VAT_OUTPUT mapping so PostingEngineService throws mid-transaction AFTER sales_orders & payments inserts
+    // Delete VAT_OUTPUT mapping AND deactivate standard fallback account 211200 so PostingEngineService throws mid-transaction AFTER sales_orders & payments inserts
     await withTenantContext({ tenantId, userId, scopes: ['*'] } as any, async (tx) => {
       await tx
         .delete(accountMappings)
@@ -395,6 +327,16 @@ describe('Priority 1 Gap Closure: DB Idempotency, Server-Side Drafts & Rollback 
             eq(accountMappings.tenantId, tenantId),
             eq(accountMappings.legalEntityId, legalEntityId),
             eq(accountMappings.mappingKey, 'VAT_OUTPUT')
+          )
+        );
+      await tx
+        .update(chartOfAccounts)
+        .set({ status: 'INACTIVE' })
+        .where(
+          and(
+            eq(chartOfAccounts.tenantId, tenantId),
+            eq(chartOfAccounts.legalEntityId, legalEntityId),
+            eq(chartOfAccounts.accountCode, '211200')
           )
         );
     });

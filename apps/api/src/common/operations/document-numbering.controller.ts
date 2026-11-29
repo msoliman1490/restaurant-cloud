@@ -71,7 +71,7 @@ export class DocumentNumberingController {
   }
 
   @Post('allocate')
-  @RequirePermissions('tenant.read')
+  @RequirePermissions('tenant.manage')
   async allocateNext(
     @CurrentContext() context: TenantContext,
     @Body() body: unknown

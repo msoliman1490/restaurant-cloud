@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { NAVIGATION_GROUPS, type NavTab, type NavItemConfig } from '../config/navigation';
+import { NAVIGATION_GROUPS, canAccessNavItem, type NavTab, type NavItemConfig } from '../config/navigation';
 
 export type { NavTab };
 
@@ -87,20 +87,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   }, [currentTab]);
 
-  const canAccessItem = (item: NavItemConfig): boolean => {
-    if (item.requiresPlatformAdmin && !user?.isPlatformAdmin) return false;
-    if (isCashierOnly && !item.cashierAllowed) return false;
-    if (item.requiredIndustry && !activeIndustries.includes(item.requiredIndustry)) {
-      return false;
-    }
-    if (!item.requiredPermissions || item.requiredPermissions.length === 0) {
-      return true;
-    }
-    if (!permissions || permissions.length === 0 || permissions.includes('*')) {
-      return true;
-    }
-    return item.requiredPermissions.some((perm) => hasPermission(perm));
-  };
+  const canAccessItem = (item: NavItemConfig): boolean =>
+    canAccessNavItem(item, {
+      isPlatformAdmin: user?.isPlatformAdmin,
+      isCashierOnly,
+      activeIndustries,
+      hasPermission,
+    });
 
   const visibleGroups = useMemo(
     () =>
@@ -108,7 +101,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         ...group,
         items: group.items.filter(canAccessItem),
       })).filter((group) => group.items.length > 0),
-    [activeIndustries, isCashierOnly, permissions, user?.isPlatformAdmin],
+    [activeIndustries, isCashierOnly, permissions, role?.name, user?.isPlatformAdmin],
   );
 
   const toggleGroup = (groupId: string) => {

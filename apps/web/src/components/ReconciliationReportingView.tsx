@@ -14,13 +14,15 @@ import {
   Building2,
   Download,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { apiClient, generateIdempotencyKey } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useLocale } from '../context/LocaleContext';
 import { exportToCsv } from '../utils/export';
 
 type ReportTab =
   | 'dashboard'
+  | 'aging'
   | 'trial-balance'
   | 'general-ledger'
   | 'account-statement'
@@ -70,17 +72,24 @@ const fmt = (val: string | number | undefined | null) =>
   });
 
 export const ReconciliationReportingView: React.FC = () => {
+  const { activeLegalEntity, activeBranch } = useAuth();
   const { showToast } = useToast();
   const { dir } = useLocale();
   const [activeTab, setActiveTab] = useState<ReportTab>('dashboard');
   const [entities, setEntities] = useState<LegalEntityOption[]>([]);
   const [branches, setBranches] = useState<BranchOption[]>([]);
-  const [legalEntityId, setLegalEntityId] = useState<string>('');
-  const [branchId, setBranchId] = useState<string>('');
+  const [legalEntityId, setLegalEntityId] = useState<string>(activeLegalEntity?.id || '');
+  const [branchId, setBranchId] = useState<string>(activeBranch?.id || '');
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [search, setSearch] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
+
+  // Real AR / AP Aging (Phase 6 authoritative endpoint /accounting/reports/aging)
+  const [agingEntityType, setAgingEntityType] = useState<'CUSTOMER' | 'SUPPLIER'>('CUSTOMER');
+  const [agingAsOfDate, setAgingAsOfDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [agingData, setAgingData] = useState<any>(null);
+  const [expandedAgingPartners, setExpandedAgingPartners] = useState<Record<string, boolean>>({});
 
   // Dashboard & Reconciliation items
   const [liveRecon, setLiveRecon] = useState<any>(null);
@@ -178,6 +187,15 @@ export const ReconciliationReportingView: React.FC = () => {
         ]);
         setLiveRecon(liveRes);
         setReconRuns(runsRes?.data ?? (Array.isArray(runsRes) ? runsRes : []));
+      } else if (activeTab === 'aging') {
+        const agingQs = new URLSearchParams({
+          legalEntityId,
+          entityType: agingEntityType,
+        });
+        if (branchId) agingQs.set('branchId', branchId);
+        if (agingAsOfDate) agingQs.set('asOfDate', agingAsOfDate);
+        const d = await apiClient.get<any>(`/api/v1/accounting/reports/aging?${agingQs.toString()}`);
+        setAgingData(d);
       } else if (activeTab === 'trial-balance') {
         const data = await apiClient.get<any>(`/api/v1/accounting/reports/trial-balance-hierarchy?${qs.toString()}`);
         setTbData(data);
@@ -211,21 +229,26 @@ export const ReconciliationReportingView: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [legalEntityId, branchId, startDate, endDate, search, activeTab, glPage, stmtPage, discPage, selectedAccountId, showToast]);
+  }, [legalEntityId, branchId, startDate, endDate, search, activeTab, glPage, stmtPage, discPage, selectedAccountId, agingEntityType, agingAsOfDate, showToast]);
 
   useEffect(() => {
     fetchTabData();
   }, [fetchTabData]);
 
   const handleRunSnapshot = async () => {
-    if (!legalEntityId) return;
+    if (!legalEntityId || loading) return;
     setLoading(true);
     try {
-      await apiClient.post('/api/v1/accounting/reconciliation/runs', {
-        legalEntityId,
-        branchId: branchId || undefined,
-        idempotencyKey: `recon-ui-${legalEntityId}-${Date.now()}`,
-      });
+      const idemKey = generateIdempotencyKey(`recon-${legalEntityId}`);
+      await apiClient.post(
+        '/api/v1/accounting/reconciliation/runs',
+        {
+          legalEntityId,
+          branchId: branchId || undefined,
+          idempotencyKey: idemKey,
+        },
+        { idempotencyKey: idemKey }
+      );
       showToast('تم حفظ لقطة المصالحة المالية بنجاح', 'success');
       fetchTabData();
     } catch (err: any) {
@@ -384,6 +407,7 @@ export const ReconciliationReportingView: React.FC = () => {
     { id: 'inventory-recon', label: 'مصالحة المخزون' },
     { id: 'vault-bank-recon', label: 'الخزائن والبنوك' },
     { id: 'ar-ap-recon', label: 'العملاء والموردين' },
+    { id: 'aging', label: 'أعمار الذمم (AR/AP Aging)' },
     { id: 'gateway-aggregator-recon', label: 'البوابات والتوصيل' },
     { id: 'interbranch-intercompany-recon', label: 'الفروع والشركات' },
     { id: 'discrepancies', label: 'الفروقات المفتوحة' },
@@ -544,13 +568,262 @@ export const ReconciliationReportingView: React.FC = () => {
         </div>
       )}
 
-      {activeTab === 'inventory-recon' && renderReconTable(filterReconItems(['INVENTORY', 'INVENTORY_IN_TRANSIT']))}
+      {activeTab === 'inventory-recon' &&
+        renderReconTable(filterReconItems(['INVENTORY', 'INVENTORY_IN_TRANSIT', 'GRNI']))}
       {activeTab === 'vault-bank-recon' && renderReconTable(filterReconItems(['CASH_VAULTS', 'BANK_ACCOUNTS']))}
       {activeTab === 'ar-ap-recon' && renderReconTable(filterReconItems(['AR_CUSTOMERS', 'AP_SUPPLIERS']))}
       {activeTab === 'gateway-aggregator-recon' &&
         renderReconTable(filterReconItems(['PAYMENT_GATEWAYS', 'DELIVERY_AGGREGATORS', 'CLEARING_ACCOUNTS']))}
       {activeTab === 'interbranch-intercompany-recon' &&
         renderReconTable(filterReconItems(['INTER_BRANCH_TRANSFERS', 'INTERCOMPANY_AFFILIATES']))}
+
+      {/* Real AR & AP Aging Report (Phase 6 Authoritative Endpoint) */}
+      {activeTab === 'aging' && (
+        <div className="space-y-4">
+          <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setAgingEntityType('CUSTOMER')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  agingEntityType === 'CUSTOMER'
+                    ? 'bg-[#0D6E4F] text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                ذمم العملاء (AR Aging)
+              </button>
+              <button
+                type="button"
+                onClick={() => setAgingEntityType('SUPPLIER')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  agingEntityType === 'SUPPLIER'
+                    ? 'bg-[#0D6E4F] text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                ذمم الموردين (AP Aging)
+              </button>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-slate-500">حتى تاريخ (As-Of):</label>
+                <input
+                  type="date"
+                  value={agingAsOfDate}
+                  onChange={(e) => setAgingAsOfDate(e.target.value)}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs bg-white"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={!agingData?.entities?.length}
+                onClick={() =>
+                  exportToCsv(
+                    `aging-${agingEntityType.toLowerCase()}-${agingAsOfDate}.csv`,
+                    (agingData?.entities ?? []).map((e: any) => {
+                      const b = e.buckets || e;
+                      return {
+                        partnerNumber: e.partnerNumber,
+                        partnerName: e.partnerNameAr || e.partnerNameEn,
+                        notDue: Number(b.notDue ?? 0).toFixed(2),
+                        days1_30: Number(b.days1_30 ?? 0).toFixed(2),
+                        days31_60: Number(b.days31_60 ?? 0).toFixed(2),
+                        days61_90: Number(b.days61_90 ?? 0).toFixed(2),
+                        days90Plus: Number(b.days90Plus ?? 0).toFixed(2),
+                        total: Number(b.total ?? 0).toFixed(2),
+                      };
+                    }),
+                    [
+                      { key: 'partnerNumber', header: 'رقم الشريك' },
+                      { key: 'partnerName', header: 'الاسم' },
+                      { key: 'notDue', header: 'غير مستحق' },
+                      { key: 'days1_30', header: '1-30 يوم' },
+                      { key: 'days31_60', header: '31-60 يوم' },
+                      { key: 'days61_90', header: '61-90 يوم' },
+                      { key: 'days90Plus', header: '+90 يوم' },
+                      { key: 'total', header: 'الإجمالي' },
+                    ]
+                  )
+                }
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white transition"
+              >
+                <Download className="w-3.5 h-3.5" /> CSV
+              </button>
+            </div>
+          </div>
+
+          {agingData && (
+            <>
+              {/* Live 3-Way Reconciliation Banner */}
+              <div
+                className={`p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
+                  agingData.reconciliation?.isReconciled
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  {agingData.reconciliation?.isReconciled ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-amber-600" />
+                  )}
+                  <span>
+                    {agingData.reconciliation?.isReconciled
+                      ? 'متطابق 100% بين تقرير الأعمار والرصيد الفرعي وحساب الأستاذ العام'
+                      : 'يوجد فرق بين تقرير الأعمار والرصيد الفرعي أو الأستاذ العام'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
+                  <span>الأعمار: {fmt(agingData.reconciliation?.agingTotal)}</span>
+                  <span>الأستاذ الفرعي: {fmt(agingData.reconciliation?.subledgerTotal)}</span>
+                  <span>
+                    الأستاذ العام ({agingData.reconciliation?.glControlAccount?.accountCode || '—'}):{' '}
+                    {fmt(agingData.reconciliation?.glControlAccount?.balance)}
+                  </span>
+                </div>
+              </div>
+
+              {/* 5-Bucket Summary Cards */}
+              <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+                <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+                  <div className="text-[11px] text-slate-500">غير مستحق (Current)</div>
+                  <div className="text-lg font-bold font-mono text-slate-900 mt-1">{fmt(agingData.buckets?.notDue)}</div>
+                </div>
+                <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+                  <div className="text-[11px] text-slate-500">1 - 30 يوم</div>
+                  <div className="text-lg font-bold font-mono text-amber-700 mt-1">{fmt(agingData.buckets?.days1_30)}</div>
+                </div>
+                <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+                  <div className="text-[11px] text-slate-500">31 - 60 يوم</div>
+                  <div className="text-lg font-bold font-mono text-orange-700 mt-1">{fmt(agingData.buckets?.days31_60)}</div>
+                </div>
+                <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+                  <div className="text-[11px] text-slate-500">61 - 90 يوم</div>
+                  <div className="text-lg font-bold font-mono text-rose-600 mt-1">{fmt(agingData.buckets?.days61_90)}</div>
+                </div>
+                <div className="bg-white p-3.5 rounded-xl border border-rose-200">
+                  <div className="text-[11px] text-rose-600">+90 يوم</div>
+                  <div className="text-lg font-bold font-mono text-rose-700 mt-1">{fmt(agingData.buckets?.days90Plus)}</div>
+                </div>
+                <div className="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200">
+                  <div className="text-[11px] text-emerald-700 font-semibold">الإجمالي المستحق</div>
+                  <div className="text-lg font-bold font-mono text-emerald-900 mt-1">
+                    {fmt(agingData.summary?.totalOutstanding)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Partner Rollup & Expandable Invoice Drill-Down */}
+              <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto">
+                <table className="w-full text-sm text-start">
+                  <thead className="bg-slate-50 text-slate-600 border-b border-slate-200 text-xs">
+                    <tr>
+                      <th className="py-3 px-3 text-start">الشريك</th>
+                      <th className="py-3 px-3 text-end">غير مستحق</th>
+                      <th className="py-3 px-3 text-end">1-30</th>
+                      <th className="py-3 px-3 text-end">31-60</th>
+                      <th className="py-3 px-3 text-end">61-90</th>
+                      <th className="py-3 px-3 text-end">+90</th>
+                      <th className="py-3 px-3 text-end">الإجمالي</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(agingData.entities ?? []).length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-xs text-slate-400">
+                          لا توجد فواتير مفتوحة حتى تاريخ {agingAsOfDate}
+                        </td>
+                      </tr>
+                    ) : (
+                      (agingData.entities ?? []).map((partner: any) => {
+                        const isOpen = !!expandedAgingPartners[partner.partnerId];
+                        return (
+                          <React.Fragment key={partner.partnerId}>
+                            <tr
+                              onClick={() =>
+                                setExpandedAgingPartners((prev) => ({
+                                  ...prev,
+                                  [partner.partnerId]: !isOpen,
+                                }))
+                              }
+                              className="border-b border-slate-100 hover:bg-slate-50 cursor-pointer"
+                            >
+                              <td className="py-2.5 px-3">
+                                <div className="flex items-center gap-2">
+                                  {isOpen ? (
+                                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                                  ) : (
+                                    <ChevronLeft className="w-4 h-4 text-slate-400" />
+                                  )}
+                                  <span className="font-mono text-xs text-[#0D6E4F]">{partner.partnerNumber}</span>
+                                  <span className="font-semibold text-slate-800">
+                                    {partner.partnerNameAr || partner.partnerNameEn}
+                                  </span>
+                                  <span className="text-[10px] bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded">
+                                    {(partner.invoices ?? []).length} فواتير
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-xs text-end">
+                                {fmt(partner.buckets?.notDue ?? partner.notDue)}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-xs text-end">
+                                {fmt(partner.buckets?.days1_30 ?? partner.days1_30)}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-xs text-end">
+                                {fmt(partner.buckets?.days31_60 ?? partner.days31_60)}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-xs text-end">
+                                {fmt(partner.buckets?.days61_90 ?? partner.days61_90)}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-xs text-end text-rose-700 font-semibold">
+                                {fmt(partner.buckets?.days90Plus ?? partner.days90Plus)}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-xs text-end font-bold text-slate-900">
+                                {fmt(partner.buckets?.total ?? partner.total)}
+                              </td>
+                            </tr>
+                            {isOpen &&
+                              (partner.invoices ?? []).map((inv: any) => (
+                                <tr key={inv.invoiceId} className="bg-slate-50/70 border-b border-slate-100 text-xs">
+                                  <td className="py-2 ps-10 pe-3 text-slate-600" colSpan={2}>
+                                    <span className="font-mono font-semibold text-slate-800">{inv.invoiceNumber}</span>
+                                    {inv.invoiceType === 'CREDIT_NOTE' && (
+                                      <span className="ms-2 px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px]">
+                                        إشعار دائن
+                                      </span>
+                                    )}
+                                    <span className="ms-3 text-slate-400">
+                                      إصدار: {inv.issueDate} | استحقاق: {inv.dueDate}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 text-end text-slate-500">
+                                    {inv.daysPastDue > 0 ? `${inv.daysPastDue} يوم تأخير` : 'غير مستحق'}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-end text-slate-500">
+                                    الإجمالي: {fmt(inv.grandTotal)}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-end text-emerald-700">
+                                    المسدد: {fmt(inv.settledAsOf)}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-end font-semibold text-slate-900" colSpan={2}>
+                                    المتبقي: {fmt(inv.outstandingAsOf)}
+                                  </td>
+                                </tr>
+                              ))}
+                          </React.Fragment>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Hierarchical Trial Balance */}
       {activeTab === 'trial-balance' && tbData && (

@@ -67,14 +67,18 @@ export class IdempotencyInterceptor implements NestInterceptor {
       return next.handle();
     }
 
-    const rawUrl: string =
+    const concretePath: string =
+      (typeof request.url === 'string' ? request.url.split('?')[0] : '') ||
       request.routeOptions?.url ||
       request.routerPath ||
-      (typeof request.url === 'string' ? request.url.split('?')[0] : '') ||
       'unknown';
-    const scope = `${method}:${rawUrl}`.slice(0, 50);
+    const rawScope = `${method}:${concretePath}`;
+    const scope =
+      rawScope.length <= 50
+        ? rawScope
+        : `${method}:${createHash('sha256').update(concretePath).digest('hex').slice(0, 42)}`.slice(0, 50);
     const requestHash = createHash('sha256')
-      .update(`${scope}:${JSON.stringify(request.body ?? {})}`)
+      .update(`${method}:${concretePath}:${JSON.stringify(request.body ?? {})}`)
       .digest('hex');
 
     return from(this.acquireOrReplay(tenantContext, scope, idempotencyKey, requestHash)).pipe(

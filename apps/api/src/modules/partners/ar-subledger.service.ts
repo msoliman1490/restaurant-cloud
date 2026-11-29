@@ -310,55 +310,52 @@ export class ArSubledgerService {
 
         const currentBalance = parseFloat(balance?.customerBalance || '0');
         const creditLimit = parseFloat(settings?.creditLimit || '0');
+        const isCreditNote = invoice.invoiceType === 'CREDIT_NOTE';
 
-        if (settings?.isCreditBlocked) {
+        if (!isCreditNote && settings?.isCreditBlocked) {
           throw new BadRequestException('تم إيقاف التعامل الائتماني مع هذا العميل');
         }
 
-        if (creditLimit > 0 && currentBalance + grandTotal > creditLimit) {
+        if (!isCreditNote && creditLimit > 0 && currentBalance + grandTotal > creditLimit) {
           throw new BadRequestException(
             `تجاوز حد الائتمان: الرصيد القائم (${currentBalance.toFixed(2)}) + الفاتورة (${grandTotal.toFixed(2)}) يتجاوز الحد المعتمد (${creditLimit.toFixed(2)})`
           );
         }
 
-        // Resolve Standard Chart of Accounts via AccountMappings (with legacy code fallback)
-        const arControlAcc = await this.resolveMappedOrCodeAccount(
-          tx,
-          context.tenantId,
-          invoice.legalEntityId,
-          DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE,
-          ['113100', '113000']
-        );
-        const revenueAcc = await this.resolveMappedOrCodeAccount(
-          tx,
-          context.tenantId,
-          invoice.legalEntityId,
-          DefaultAccountMappingKey.SALES,
-          ['411000', '4100']
-        );
-        const vatAcc = await this.resolveMappedOrCodeAccount(
-          tx,
-          context.tenantId,
-          invoice.legalEntityId,
-          DefaultAccountMappingKey.VAT_OUTPUT,
-          ['211200', '212000', '2120']
-        );
-
-        // Post Balanced GL Entry via PostingEngineService linked to the FINAL approved invoice number
+        // Post Balanced GL Entry via PostingEngineService using authoritative AccountMappingEngine
         const journalNumber = `JRN-AR-${finalInvoiceNumber}`;
-        const glEntry = await this.postingEngine.postEntry(
-          context,
-          {
-            legalEntityId: invoice.legalEntityId,
-            branchId: invoice.branchId,
-            journalNumber,
-            journalType: JournalType.GENERAL,
-            sourceType: 'AR_INVOICE',
-            sourceId: invoice.id,
-            description: `استحقاق فاتورة مبيعات آجل رقم ${finalInvoiceNumber}`,
-            lines: [
+        const glLines = isCreditNote
+          ? [
               {
-                accountId: arControlAcc.id,
+                mappingKey: DefaultAccountMappingKey.SALES_RETURNS,
+                debit: invoice.taxableAmount,
+                credit: 0,
+                description: `مرتجعات/خصومات مبيعات - إشعار دائن ${finalInvoiceNumber}`,
+              },
+              ...(parseFloat(invoice.taxAmount) > 0
+                ? [
+                    {
+                      mappingKey: DefaultAccountMappingKey.VAT_OUTPUT,
+                      debit: invoice.taxAmount,
+                      credit: 0,
+                      description: `تخفيض ضريبة مخرجات - إشعار دائن ${finalInvoiceNumber}`,
+                    },
+                  ]
+                : []),
+              {
+                mappingKey: DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE,
+                partnerId: invoice.partnerId,
+                partnerRole: 'CUSTOMER',
+                subledgerDocumentType: 'AR_CREDIT_NOTE',
+                subledgerDocumentId: invoice.id,
+                debit: 0,
+                credit: invoice.grandTotal,
+                description: `تخفيض ذمم مدينة - إشعار دائن ${finalInvoiceNumber}`,
+              },
+            ]
+          : [
+              {
+                mappingKey: DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE,
                 partnerId: invoice.partnerId,
                 partnerRole: 'CUSTOMER',
                 subledgerDocumentType: 'AR_INVOICE',
@@ -368,21 +365,41 @@ export class ArSubledgerService {
                 description: `ذمم مدينة - فاتورة مبيعات ${finalInvoiceNumber}`,
               },
               {
-                accountId: revenueAcc.id,
+                mappingKey: DefaultAccountMappingKey.SALES,
                 debit: 0,
                 credit: invoice.taxableAmount,
                 description: `إيرادات مبيعات - فاتورة ${finalInvoiceNumber}`,
               },
-              {
-                accountId: vatAcc.id,
-                debit: 0,
-                credit: invoice.taxAmount,
-                description: `ضريبة مخرجات مستحقة - فاتورة ${finalInvoiceNumber}`,
-              },
-            ],
+              ...(parseFloat(invoice.taxAmount) > 0
+                ? [
+                    {
+                      mappingKey: DefaultAccountMappingKey.VAT_OUTPUT,
+                      debit: 0,
+                      credit: invoice.taxAmount,
+                      description: `ضريبة مخرجات مستحقة - فاتورة ${finalInvoiceNumber}`,
+                    },
+                  ]
+                : []),
+            ];
+
+        const glEntry = await this.postingEngine.postEntry(
+          context,
+          {
+            legalEntityId: invoice.legalEntityId,
+            branchId: invoice.branchId,
+            journalNumber,
+            journalType: JournalType.GENERAL,
+            sourceType: isCreditNote ? 'AR_CREDIT_NOTE' : 'AR_INVOICE',
+            sourceId: invoice.id,
+            description: isCreditNote
+              ? `إشعار دائن عملاء رقم ${finalInvoiceNumber}`
+              : `استحقاق فاتورة مبيعات آجل رقم ${finalInvoiceNumber}`,
+            lines: glLines,
           },
           tx
         );
+
+        const signedDelta = isCreditNote ? -grandTotal : grandTotal;
 
         // Update Invoice Status & Final Official Invoice Number
         const [updatedInvoice] = await tx
@@ -391,17 +408,17 @@ export class ArSubledgerService {
             invoiceNumber: finalInvoiceNumber,
             status: 'POSTED',
             journalEntryId: glEntry.id,
-            remainingAmount: invoice.grandTotal,
+            remainingAmount: isCreditNote ? '0.0000' : invoice.grandTotal,
           })
           .where(eq(arInvoices.id, invoice.id))
           .returning();
 
-        // Upsert Partner Balances
+        // Upsert Partner Balances (Credit Note reduces customerBalance; Invoice increases it)
         if (balance) {
           await tx
             .update(partnerBalances)
             .set({
-              customerBalance: (currentBalance + grandTotal).toFixed(4),
+              customerBalance: (currentBalance + signedDelta).toFixed(4),
               lastTransactionAt: new Date(),
               updatedAt: new Date(),
             })
@@ -412,7 +429,7 @@ export class ArSubledgerService {
             legalEntityId: invoice.legalEntityId,
             partnerId: invoice.partnerId,
             currency: invoice.currency,
-            customerBalance: grandTotal.toFixed(4),
+            customerBalance: signedDelta.toFixed(4),
           });
         }
 
@@ -485,14 +502,6 @@ export class ArSubledgerService {
         throw new BadRequestException(
           `المبلغ المطلوب تخصيصه (${totalToAllocate.toFixed(2)}) يتجاوز الرصيد غير المخصص بالسند (${availableAmount.toFixed(2)})`
         );
-      }
-
-      // Resolve Standard Chart of Accounts
-      const arControlAcc = await this.getAccountByCode(tx, context.tenantId, dto.legalEntityId, '113000');
-      const advancesAcc = await this.getAccountByCode(tx, context.tenantId, dto.legalEntityId, '213000');
-      let discountAcc: any = null;
-      if (totalDiscount > 0) {
-        discountAcc = await this.getAccountByCode(tx, context.tenantId, dto.legalEntityId, '412000');
       }
 
       const allocationRecords = [];
@@ -570,11 +579,11 @@ export class ArSubledgerService {
         })
         .where(eq(receiptVouchers.id, voucher.id));
 
-      // 4. Post Allocation GL Entry: STRICT ZERO CASH MOVEMENT
+      // 4. Post Allocation GL Entry via authoritative AccountMappingEngine: STRICT ZERO CASH MOVEMENT
       const journalNumber = `JRN-AL-RV-${voucher.voucherNumber}-${Date.now().toString().slice(-4)}`;
       const glLines: any[] = [
         {
-          accountId: advancesAcc.id,
+          mappingKey: DefaultAccountMappingKey.CUSTOMER_ADVANCES,
           partnerId: partnerIdForJournal,
           partnerRole: 'CUSTOMER',
           debit: totalToAllocate.toFixed(4),
@@ -583,9 +592,9 @@ export class ArSubledgerService {
         },
       ];
 
-      if (totalDiscount > 0 && discountAcc) {
+      if (totalDiscount > 0) {
         glLines.push({
-          accountId: discountAcc.id,
+          mappingKey: DefaultAccountMappingKey.SALES_DISCOUNTS,
           debit: totalDiscount.toFixed(4),
           credit: 0,
           description: `خصم تعجيل دفع مسموح به - تخصيص سند قبض ${voucher.voucherNumber}`,
@@ -593,7 +602,7 @@ export class ArSubledgerService {
       }
 
       glLines.push({
-        accountId: arControlAcc.id,
+        mappingKey: DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE,
         partnerId: partnerIdForJournal,
         partnerRole: 'CUSTOMER',
         debit: 0,
@@ -688,6 +697,7 @@ export class ArSubledgerService {
             eq(arReceiptAllocations.id, allocationId)
           )
         )
+        .for('update')
         .limit(1);
 
       if (!alloc) throw new NotFoundException('سجل التخصيص غير موجود');
@@ -736,19 +746,42 @@ export class ArSubledgerService {
           .where(eq(receiptVouchers.id, voucher.id));
       }
 
-      // 3. Mark Allocation Reversed
+      // 3. Mark Allocation Reversed & Restore partner_balances
       await tx
         .update(arReceiptAllocations)
         .set({ status: 'REVERSED' })
         .where(eq(arReceiptAllocations.id, alloc.id));
 
-      // 4. Reverse GL Entry
-      const arControlAcc = await this.getAccountByCode(tx, context.tenantId, alloc.legalEntityId, '113000');
-      const advancesAcc = await this.getAccountByCode(tx, context.tenantId, alloc.legalEntityId, '213000');
+      if (invoice) {
+        const [pb] = await tx
+          .select()
+          .from(partnerBalances)
+          .where(
+            and(
+              eq(partnerBalances.legalEntityId, alloc.legalEntityId),
+              eq(partnerBalances.partnerId, invoice.partnerId),
+              eq(partnerBalances.currency, invoice.currency)
+            )
+          )
+          .for('update')
+          .limit(1);
+        if (pb) {
+          await tx
+            .update(partnerBalances)
+            .set({
+              customerBalance: (parseFloat(pb.customerBalance) + totalReversal).toFixed(4),
+              customerUnallocatedReceipts: (parseFloat(pb.customerUnallocatedReceipts) + allocatedAmt).toFixed(4),
+              lastTransactionAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(partnerBalances.id, pb.id));
+        }
+      }
 
+      // 4. Reverse GL Entry via authoritative AccountMappingEngine
       const lines: any[] = [
         {
-          accountId: arControlAcc.id,
+          mappingKey: DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE,
           partnerId: invoice?.partnerId || null,
           partnerRole: 'CUSTOMER',
           debit: totalReversal.toFixed(4),
@@ -756,7 +789,7 @@ export class ArSubledgerService {
           description: `إعادة فتح ذمة العميل لإلغاء التخصيص`,
         },
         {
-          accountId: advancesAcc.id,
+          mappingKey: DefaultAccountMappingKey.CUSTOMER_ADVANCES,
           partnerId: invoice?.partnerId || null,
           partnerRole: 'CUSTOMER',
           debit: 0,
@@ -766,9 +799,8 @@ export class ArSubledgerService {
       ];
 
       if (discountAmt > 0) {
-        const discountAcc = await this.getAccountByCode(tx, context.tenantId, alloc.legalEntityId, '412000');
         lines.push({
-          accountId: discountAcc.id,
+          mappingKey: DefaultAccountMappingKey.SALES_DISCOUNTS,
           partnerId: invoice?.partnerId || null,
           partnerRole: 'CUSTOMER',
           debit: 0,

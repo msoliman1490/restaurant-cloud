@@ -34,137 +34,6 @@ const ALL_WAREHOUSES_OPTION: Warehouse = {
   status: 'ACTIVE',
 };
 
-const INITIAL_TRANSFERS: StockTransfer[] = [
-  {
-    id: 'trf-1',
-    transferNumber: 'TRF-2026-0042',
-    sourceWarehouseName: 'المستودع المركزي (الملز)',
-    destinationWarehouseName: 'مستودع فرع العليا',
-    status: 'IN_TRANSIT',
-    itemCount: 4,
-    totalShippedQty: 40,
-    totalReceivedQty: 0,
-    totalDamagedQty: 0,
-    totalLostQty: 0,
-    requestedAt: '2026-11-08 09:30',
-    approvedAt: '2026-11-08 10:15',
-    notes: 'تحويل مبرد دوري لتغذية المستودع',
-  },
-  {
-    id: 'trf-2',
-    transferNumber: 'TRF-2026-0041',
-    sourceWarehouseName: 'المستودع المركزي (الملز)',
-    destinationWarehouseName: 'مستودع فرع الملقا',
-    status: 'RECEIVED',
-    itemCount: 6,
-    totalShippedQty: 60,
-    totalReceivedQty: 58,
-    totalDamagedQty: 2,
-    totalLostQty: 0,
-    requestedAt: '2026-11-07 14:15',
-    approvedAt: '2026-11-07 15:00',
-    notes: 'تم الاستلام مع رصد 2 وحدة تالفة أثناء النقل',
-  },
-  {
-    id: 'trf-3',
-    transferNumber: 'TRF-2026-0043',
-    sourceWarehouseName: 'المستودع المركزي (الملز)',
-    destinationWarehouseName: 'مستودع فرع العليا',
-    status: 'DRAFT',
-    itemCount: 2,
-    totalShippedQty: 0,
-    totalReceivedQty: 0,
-    totalDamagedQty: 0,
-    totalLostQty: 0,
-    requestedAt: '2026-11-09 10:00',
-    notes: 'طلب تغذية عاجل قيد انتظار المراجعة والاعتماد',
-  },
-];
-
-const INITIAL_STOCKTAKES: StocktakeOrder[] = [
-  {
-    id: 'stk-1',
-    orderNumber: 'STK-2026-0012',
-    warehouseName: 'مستودع فرع العليا',
-    stocktakeType: 'FULL',
-    countFrequency: 'PERIODIC',
-    status: 'IN_PROGRESS',
-    freezeMovements: true,
-    itemCount: 3,
-    countedCount: 0,
-    totalVarianceQty: 0,
-    totalVarianceAmount: 0,
-    createdAt: '2026-11-09 08:00',
-    notes: 'جرد ربع سنوي شامل لمستودع فرع العليا مع تجميد الحركات',
-  },
-  {
-    id: 'stk-2',
-    orderNumber: 'STK-2026-0011',
-    warehouseName: 'المستودع المركزي (الملز)',
-    stocktakeType: 'PARTIAL',
-    countFrequency: 'SURPRISE',
-    status: 'APPROVED',
-    freezeMovements: false,
-    itemCount: 2,
-    countedCount: 2,
-    totalVarianceQty: 2,
-    totalVarianceAmount: 29.0,
-    createdAt: '2026-11-07 10:30',
-    countedAt: '2026-11-07 14:00',
-    approvedAt: '2026-11-07 16:30',
-    notes: 'جرد مفاجئ لأصناف اللحوم وتم اعتماد التسوية المخزنية',
-  },
-];
-
-const INITIAL_MOVEMENTS: InventoryMovementRow[] = [
-  {
-    id: 'mov-1',
-    movementNumber: 'MOV-RCV-M49X1-102',
-    movementType: 'PURCHASE_RECEIPT',
-    direction: 'IN',
-    warehouseName: 'المستودع المركزي (الملز)',
-    itemName: 'برجر أنجوس كلاسيك (شريحة خام)',
-    itemSku: 'BRG-001',
-    quantity: 200,
-    unitCost: 14.5,
-    totalCost: 2900,
-    batchNumber: 'LOT-2026-11-A',
-    notes: 'توريد مباشر بموجب فاتورة المورد INV-449',
-    occurredAt: '2026-11-08 08:30',
-    isReversed: false,
-  },
-  {
-    id: 'mov-2',
-    movementNumber: 'MOV-ISS-M49X2-108',
-    movementType: 'INTERNAL_CONSUMPTION',
-    direction: 'OUT',
-    warehouseName: 'مستودع فرع العليا',
-    itemName: 'برجر دجاج كرسبي مقرمش',
-    itemSku: 'BRG-002',
-    quantity: 15,
-    unitCost: 11.0,
-    totalCost: 165,
-    notes: 'صرف تحضيري للمطبخ الداخلي',
-    occurredAt: '2026-11-08 11:45',
-    isReversed: false,
-  },
-  {
-    id: 'mov-3',
-    movementNumber: 'MOV-TRF-M49X3-205',
-    movementType: 'BRANCH_TRANSFER',
-    direction: 'OUT',
-    warehouseName: 'المستودع المركزي (الملز)',
-    itemName: 'كوكاكولا عبوة معدنية 330 مل',
-    itemSku: 'BEV-001',
-    quantity: 100,
-    unitCost: 2.2,
-    totalCost: 220,
-    notes: 'تحويل بين الفروع - إرسال إلى فرع العليا',
-    occurredAt: '2026-11-08 14:10',
-    isReversed: false,
-  },
-];
-
 export const InventoryView: React.FC = () => {
   const { activeLegalEntity, activeBranch } = useAuth();
   const { dir } = useLocale();
@@ -172,9 +41,9 @@ export const InventoryView: React.FC = () => {
 
   const [warehouses, setWarehouses] = useState<Warehouse[]>([ALL_WAREHOUSES_OPTION]);
   const [balances, setBalances] = useState<StockBalance[]>([]);
-  const [movements, setMovements] = useState<InventoryMovementRow[]>(INITIAL_MOVEMENTS);
-  const [transfers, setTransfers] = useState<StockTransfer[]>(INITIAL_TRANSFERS);
-  const [stocktakes, setStocktakes] = useState<StocktakeOrder[]>(INITIAL_STOCKTAKES);
+  const [movements, setMovements] = useState<InventoryMovementRow[]>([]);
+  const [transfers] = useState<StockTransfer[]>([]);
+  const [stocktakes, setStocktakes] = useState<StocktakeOrder[]>([]);
   const [catalogItems, setCatalogItems] = useState<Array<{ id: string; sku: string; nameAr: string; baseUomId: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -183,11 +52,13 @@ export const InventoryView: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
+      const entityQ = activeLegalEntity?.id ? `&legalEntityId=${activeLegalEntity.id}` : '';
+      const whEntityQ = activeLegalEntity?.id ? `?legalEntityId=${activeLegalEntity.id}` : '';
       const [whRes, balRes, movRes, stkRes, itemsRes] = await Promise.allSettled([
-        apiClient.get<any>('/api/v1/inventory/warehouses'),
-        apiClient.get<any>('/api/v1/inventory/balances/detailed?limit=100'),
-        apiClient.get<any>('/api/v1/inventory/movements?limit=100'),
-        apiClient.get<any>('/api/v1/inventory/stocktakes?limit=50'),
+        apiClient.get<any>(`/api/v1/inventory/warehouses${whEntityQ}`),
+        apiClient.get<any>(`/api/v1/inventory/balances/detailed?limit=100${entityQ}`),
+        apiClient.get<any>(`/api/v1/inventory/movements?limit=100${entityQ}`),
+        apiClient.get<any>(`/api/v1/inventory/stocktakes?limit=50${entityQ}`),
         apiClient.get<any>('/api/v1/catalog/items?limit=100'),
       ]);
 
@@ -318,11 +189,7 @@ export const InventoryView: React.FC = () => {
     isIssueModalOpen,
     isReceiveModalOpen,
   ]);
-  const [countedItems, setCountedItems] = useState<Array<{ id: string; name: string; sku: string; sysQty: number; countQty: number; unitCost: number }>>([
-    { id: 'prod-1', name: 'برجر أنجوس كلاسيك (شريحة خام)', sku: 'BRG-001', sysQty: 85, countQty: 85, unitCost: 14.5 },
-    { id: 'prod-2', name: 'برجر دجاج كرسبي مقرمش', sku: 'BRG-002', sysQty: 18, countQty: 15, unitCost: 11.0 },
-    { id: 'prod-5', name: 'كوكاكولا عبوة معدنية 330 مل', sku: 'BEV-001', sysQty: 350, countQty: 355, unitCost: 2.2 },
-  ]);
+  const [countedItems, setCountedItems] = useState<Array<{ id: string; name: string; sku: string; sysQty: number; countQty: number; unitCost: number }>>([]);
 
   // Receive Form
   const [rcvWarehouse, setRcvWarehouse] = useState('wh-1');
@@ -492,37 +359,14 @@ export const InventoryView: React.FC = () => {
 
   const handleCreateTransfer = (e: React.FormEvent) => {
     e.preventDefault();
-    if (srcWh === dstWh) {
-      alert('لا يمكن التحويل إلى نفس المستودع');
-      return;
-    }
-
-    const src = warehouses.find((w) => w.id === srcWh);
-    const dst = warehouses.find((w) => w.id === dstWh);
-    const qty = parseFloat(transferQty) || 10;
-
-    const newTrf: StockTransfer = {
-      id: `trf-${Date.now()}`,
-      transferNumber: `TRF-2026-00${transfers.length + 44}`,
-      sourceWarehouseName: src?.name ?? 'مستودع المصدر',
-      destinationWarehouseName: dst?.name ?? 'مستودع الوجهة',
-      status: 'DRAFT',
-      itemCount: 1,
-      totalShippedQty: qty,
-      totalReceivedQty: 0,
-      totalDamagedQty: 0,
-      totalLostQty: 0,
-      requestedAt: 'الآن',
-      notes: `طلب مناقلة كمية ${qty} بين الفروع`,
-    };
-
-    setTransfers([newTrf, ...transfers]);
     setIsTransferModalOpen(false);
+    setActiveTab('TRANSFERS');
   };
 
   const handleConfirmReceiveTransfer = (e: React.FormEvent) => {
     e.preventDefault();
     setSelectedTransferForReceive(null);
+    setActiveTab('TRANSFERS');
   };
 
   // Stocktake Handlers
@@ -560,6 +404,18 @@ export const InventoryView: React.FC = () => {
   };
 
   const handleOpenCountModal = (stk: StocktakeOrder) => {
+    const whBalances = balances.filter((b) => !stk.warehouseName || b.warehouseName === stk.warehouseName);
+    const sourceRows = whBalances.length > 0 ? whBalances : balances;
+    setCountedItems(
+      sourceRows.map((b) => ({
+        id: b.itemId,
+        name: b.itemName,
+        sku: b.itemSku,
+        sysQty: b.onHandQty,
+        countQty: b.onHandQty,
+        unitCost: b.wacCost ?? b.unitCost,
+      }))
+    );
     setSelectedStocktakeForCount(stk);
   };
 

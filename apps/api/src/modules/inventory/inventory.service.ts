@@ -3244,6 +3244,67 @@ export class InventoryService {
         }
       }
 
+      // Post Balanced GL Entry for Inventory Adjustment Variances (Surplus -> INVENTORY_GAIN, Shortage -> INVENTORY_DAMAGE_LOSS)
+      let totalSurplusVal = 0;
+      let totalShortageVal = 0;
+      for (const l of createdLines) {
+        if (!l) continue;
+        const diffQty = parseFloat(l.differenceQuantity || '0');
+        const absVal = Math.abs(parseFloat(l.totalVarianceAmount || '0'));
+        if (diffQty > 0.0001 && absVal > 0.0001) totalSurplusVal += absVal;
+        else if (diffQty < -0.0001 && absVal > 0.0001) totalShortageVal += absVal;
+      }
+
+      if (totalSurplusVal > 0.0001 || totalShortageVal > 0.0001) {
+        const adjGlLines: any[] = [];
+        if (totalSurplusVal > 0.0001) {
+          adjGlLines.push(
+            {
+              mappingKey: DefaultAccountMappingKey.INVENTORY,
+              debit: totalSurplusVal.toFixed(4),
+              credit: '0.0000',
+              description: `فائض تسوية مخزون - ${dto.adjustmentNumber}`,
+            },
+            {
+              mappingKey: DefaultAccountMappingKey.INVENTORY_GAIN,
+              debit: '0.0000',
+              credit: totalSurplusVal.toFixed(4),
+              description: `أرباح فائض مخزون - ${dto.adjustmentNumber}`,
+            }
+          );
+        }
+        if (totalShortageVal > 0.0001) {
+          adjGlLines.push(
+            {
+              mappingKey: DefaultAccountMappingKey.INVENTORY_DAMAGE_LOSS,
+              debit: totalShortageVal.toFixed(4),
+              credit: '0.0000',
+              description: `خسارة/عجز تسوية مخزون - ${dto.adjustmentNumber}`,
+            },
+            {
+              mappingKey: DefaultAccountMappingKey.INVENTORY,
+              debit: '0.0000',
+              credit: totalShortageVal.toFixed(4),
+              description: `تخفيض مخزون - تسوية ${dto.adjustmentNumber}`,
+            }
+          );
+        }
+
+        await this.postingEngine.postEntry(
+          context,
+          {
+            legalEntityId: dto.legalEntityId,
+            journalNumber: `JV-ADJ-${dto.adjustmentNumber}`,
+            journalType: JournalType.GENERAL,
+            sourceType: 'stock_adjustment',
+            sourceId: adjustment.id,
+            description: `تسوية مخزون رقم ${dto.adjustmentNumber}`,
+            lines: adjGlLines,
+          },
+          tx
+        );
+      }
+
       await this.auditService.log(
         {
           tenantId: context.tenantId,
@@ -3431,13 +3492,16 @@ export class InventoryService {
       );
     }
 
-    const [item] = await tx
-      .select({ defaultCost: items.defaultCost })
-      .from(items)
-      .where(and(eq(items.tenantId, data.tenantId), eq(items.id, data.itemId)))
-      .limit(1);
-
-    const unitCost = item ? parseFloat(item.defaultCost) : 0;
+    const wacFromBalance = balance ? parseFloat(balance.wacCost || '0') : 0;
+    let unitCost = wacFromBalance;
+    if (unitCost <= 0) {
+      const [item] = await tx
+        .select({ defaultCost: items.defaultCost })
+        .from(items)
+        .where(and(eq(items.tenantId, data.tenantId), eq(items.id, data.itemId)))
+        .limit(1);
+      unitCost = item ? parseFloat(item.defaultCost) : 0;
+    }
     const totalCost = data.quantityToConsume * unitCost;
 
     return { totalCost, unitCost };
@@ -3629,10 +3693,19 @@ export class InventoryService {
     const currentOnHand = parseFloat(balance.onHandQty);
     const currentReserved = parseFloat(balance.reservedQty);
 
+    // 1. Consume cost layer (FIFO or WAC) BEFORE decrementing onHandQty so WAC stock check sees real balance
+    const costResult = await this.consumeStockUnified(tx, {
+      tenantId: data.tenantId,
+      legalEntityOwnerId: data.legalEntityOwnerId,
+      warehouseId: data.warehouseId,
+      itemId: data.itemId,
+      quantityToConsume: data.quantityToCommit,
+    });
+
     const newOnHand = Math.max(0, currentOnHand - data.quantityToCommit).toFixed(4);
     const newReserved = Math.max(0, currentReserved - data.quantityToCommit).toFixed(4);
 
-    // 1. Update balances
+    // 2. Update balances
     const [updated] = await tx
       .update(inventoryBalances)
       .set({
@@ -3648,15 +3721,6 @@ export class InventoryService {
         )
       )
       .returning();
-
-    // 2. Consume cost layer (FIFO or WAC)
-    const costResult = await this.consumeStockUnified(tx, {
-      tenantId: data.tenantId,
-      legalEntityOwnerId: data.legalEntityOwnerId,
-      warehouseId: data.warehouseId,
-      itemId: data.itemId,
-      quantityToConsume: data.quantityToCommit,
-    });
 
     // 3. Write movement ledger
     await tx.insert(inventoryMovements).values({
@@ -3709,6 +3773,7 @@ export class InventoryService {
           costingMethod: items.costingMethod,
           onHandQty: inventoryBalances.onHandQty,
           reservedQty: inventoryBalances.reservedQty,
+          wacCost: inventoryBalances.wacCost,
         })
         .from(inventoryBalances)
         .innerJoin(items, eq(inventoryBalances.itemId, items.id))
@@ -3719,12 +3784,14 @@ export class InventoryService {
 
       const itemsWithValuation = rows.map((r) => {
         const qty = parseFloat(r.onHandQty);
-        const cost = parseFloat(r.defaultCost);
+        const wac = parseFloat(r.wacCost || '0');
+        const cost = wac > 0 ? wac : parseFloat(r.defaultCost || '0');
         const lineValuation = qty * cost;
         totalValuation += lineValuation;
 
         return {
           ...r,
+          unitCost: cost.toFixed(4),
           totalValuation: lineValuation.toFixed(4),
         };
       });

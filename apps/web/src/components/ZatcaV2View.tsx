@@ -9,17 +9,19 @@ import {
   Activity,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useLocale } from '../context/LocaleContext';
 
 type ZatcaTab = 'config' | 'egs' | 'documents' | 'outbox' | 'reports';
 
 export const ZatcaV2View: React.FC = () => {
+  const { activeLegalEntity } = useAuth();
   const { showToast } = useToast();
   const { dir } = useLocale();
   const [activeTab, setActiveTab] = useState<ZatcaTab>('config');
   const [entities, setEntities] = useState<any[]>([]);
-  const [selectedEntityId, setSelectedEntityId] = useState('');
+  const [selectedEntityId, setSelectedEntityId] = useState(activeLegalEntity?.id || '');
   const [config, setConfig] = useState<any | null>(null);
   const [egsUnits, setEgsUnits] = useState<any[]>([]);
   const [documents, setDocuments] = useState<any[]>([]);
@@ -33,26 +35,26 @@ export const ZatcaV2View: React.FC = () => {
   const [sellerNameAr, setSellerNameAr] = useState('');
   const [environment, setEnvironment] = useState<'SANDBOX' | 'SIMULATION'>('SANDBOX');
   const [v2Enabled, setV2Enabled] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const loadEntities = useCallback(async () => {
     try {
       const res = await apiClient.get<any>('/legal-entities');
       const list = res.data || res || [];
       setEntities(list);
-      if (list.length > 0 && !selectedEntityId) {
-        setSelectedEntityId(list[0].id);
-        setSellerNameAr(list[0].legalName || '');
-        if (list[0].vatNumber) setSellerVat(list[0].vatNumber);
+      if (list.length > 0) {
+        setSelectedEntityId((prev) => prev || list[0].id);
       }
     } catch (err: any) {
       showToast(err?.message || 'تعذر تحميل المنشآت القانونية', 'error');
     }
-  }, [selectedEntityId, showToast]);
+  }, [showToast]);
 
   const loadZatcaData = useCallback(async () => {
     if (!selectedEntityId) return;
     setLoading(true);
     try {
+      const selectedEntity = entities.find((e) => e.id === selectedEntityId);
       const [cfgRes, egsRes, docsRes, outRes, errRes, recRes] = await Promise.all([
         apiClient.get<any>(`/api/v1/zatca/config?legalEntityId=${selectedEntityId}`).catch(() => null),
         apiClient.get<any>(`/api/v1/zatca/egs-units?legalEntityId=${selectedEntityId}`).catch(() => []),
@@ -63,22 +65,27 @@ export const ZatcaV2View: React.FC = () => {
       ]);
       if (cfgRes) {
         setConfig(cfgRes);
-        setSellerVat(cfgRes.sellerVatNumber || sellerVat);
-        setSellerNameAr(cfgRes.sellerNameAr || sellerNameAr);
+        setSellerVat(cfgRes.sellerVatNumber || '');
+        setSellerNameAr(cfgRes.sellerNameAr || '');
         setEnvironment(cfgRes.environment === 'SIMULATION' ? 'SIMULATION' : 'SANDBOX');
         setV2Enabled(Boolean(cfgRes.v2Enabled));
       } else {
+        // Strict reset prevents cross-company VAT/legal-name contamination when switching entities
         setConfig(null);
+        setSellerVat(selectedEntity?.vatNumber || '');
+        setSellerNameAr(selectedEntity?.legalName || '');
+        setEnvironment('SANDBOX');
+        setV2Enabled(false);
       }
       setEgsUnits(Array.isArray(egsRes) ? egsRes : egsRes?.data || []);
-      setDocuments(docsRes?.data || []);
-      setOutbox(outRes?.data || []);
-      setErrorReport(errRes?.data || []);
+      setDocuments(Array.isArray(docsRes) ? docsRes : docsRes?.data || []);
+      setOutbox(Array.isArray(outRes) ? outRes : outRes?.data || []);
+      setErrorReport(Array.isArray(errRes) ? errRes : errRes?.data || []);
       setReconReport(recRes);
     } finally {
       setLoading(false);
     }
-  }, [selectedEntityId]);
+  }, [selectedEntityId, entities]);
 
   useEffect(() => {
     loadEntities();
@@ -90,6 +97,8 @@ export const ZatcaV2View: React.FC = () => {
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || !selectedEntityId) return;
+    setIsSubmitting(true);
     try {
       await apiClient.post('/api/v1/zatca/config', {
         legalEntityId: selectedEntityId,
@@ -98,14 +107,19 @@ export const ZatcaV2View: React.FC = () => {
         environment,
         v2Enabled,
       });
-      showToast('تم حفظ إعدادات ZATCA V2 (مع إبقاء V1 نشطاً)', 'success');
+      showToast('تم حفظ إعدادات ZATCA بنجاح', 'success');
       await loadZatcaData();
     } catch (err: any) {
       showToast(err?.message || 'تعذر حفظ الإعدادات', 'error');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
   const handleProcessOutbox = async () => {
+    if (isSubmitting || !selectedEntityId) return;
+    if (!window.confirm('هل تريد تنفيذ معالجة دفعة فواتير ZATCA المعلقة في Outbox الآن؟')) return;
+    setIsSubmitting(true);
     try {
       const res = await apiClient.post<any>('/api/v1/zatca/outbox/process-batch', {
         legalEntityId: selectedEntityId,
@@ -114,10 +128,15 @@ export const ZatcaV2View: React.FC = () => {
       await loadZatcaData();
     } catch (err: any) {
       showToast(err?.message || 'تعذر معالجة Outbox', 'error');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
   const handleWatchdog = async () => {
+    if (isSubmitting || !selectedEntityId) return;
+    if (!window.confirm('هل تريد إعادة محاولة معالجة العمليات المتعثرة في ZATCA Outbox؟')) return;
+    setIsSubmitting(true);
     try {
       const res = await apiClient.post<any>('/api/v1/zatca/outbox/watchdog', {
         legalEntityId: selectedEntityId,
@@ -126,6 +145,8 @@ export const ZatcaV2View: React.FC = () => {
       await loadZatcaData();
     } catch (err: any) {
       showToast(err?.message || 'تعذر إعادة معالجة العمليات المتعثرة', 'error');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 

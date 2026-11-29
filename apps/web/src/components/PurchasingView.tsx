@@ -18,7 +18,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { apiClient, generateIdempotencyKey } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useLocale } from '../context/LocaleContext';
 
@@ -267,9 +267,16 @@ export const PurchasingView = () => {
         setItems(itemRows);
         setPrItemId((prev) => prev || itemRows[0].id);
       }
-      const defaultWh = hierarchy?.warehouses?.[0]?.id;
+      const entityWarehouses = (hierarchy?.warehouses || []).filter(
+        (w: any) => !activeLegalEntity?.id || !w.legalEntityId || w.legalEntityId === activeLegalEntity.id
+      );
+      const defaultWh = entityWarehouses[0]?.id || '';
       if (defaultWh) {
-        setPrWarehouseId((prev) => prev || defaultWh);
+        setPrWarehouseId((prev) =>
+          prev && entityWarehouses.some((w: any) => w.id === prev) ? prev : defaultWh
+        );
+      } else {
+        setPrWarehouseId('');
       }
     } catch (err: any) {
       setError(err?.message || 'تعذر تحميل بيانات المشتريات من الخادم');
@@ -291,77 +298,79 @@ export const PurchasingView = () => {
     returnsPage,
   ]);
 
-  // New Payment Form
-  const [paySupplier, setPaySupplier] = useState('شركة المراعي للألبان والأغذية');
+  // New Payment Form (requires real supplier UUID — zero fake local-state fallback)
+  const [paySupplier, setPaySupplier] = useState('');
   const [payAmount, setPayAmount] = useState('2000');
 
   const handleCreatePayment = async (e: React.FormEvent) => {
     e.preventDefault();
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(paySupplier);
-    if (activeLegalEntity?.id && isUuid) {
-      try {
-        await apiClient.post('/api/v1/purchasing/payments', {
+    if (!activeLegalEntity?.id || !isUuid) {
+      setError('يرجى تحديد الشركة القانونية ومورد صالح من سجل الموردين أولاً');
+      return;
+    }
+    try {
+      const idemKey = generateIdempotencyKey('spay');
+      await apiClient.post(
+        '/api/v1/purchasing/payments',
+        {
           legalEntityId: activeLegalEntity.id,
           supplierId: paySupplier,
           paymentNumber: `PAY-${Date.now().toString(36).toUpperCase()}`,
           amount: (parseFloat(payAmount) || 0).toFixed(4),
           paymentMethod: 'BANK_TRANSFER',
-        });
-        await loadPurchasing();
-        setIsPaymentModalOpen(false);
-        return;
-      } catch (err: any) {
-        alert(err?.message || 'فشل ترحيل سند الصرف للمورد');
-        return;
-      }
+        },
+        { idempotencyKey: idemKey }
+      );
+      await loadPurchasing();
+      setIsPaymentModalOpen(false);
+    } catch (err: any) {
+      setError(err?.message || 'فشل ترحيل سند الصرف للمورد');
     }
-    const newPmt: SupplierPaymentItem = {
-      id: `pay-${Date.now()}`,
-      paymentNumber: `PAY-2026-00${payments.length + 32}`,
-      supplierName: paySupplier,
-      amount: parseFloat(payAmount) || 0,
-      paymentMethod: 'تحويل بنكي (IBAN)',
-      paymentDate: new Date().toISOString().slice(0, 10),
-      referenceNumber: `REF-BNK-${Math.floor(10000 + Math.random() * 90000)}`,
-    };
-    setPayments([newPmt, ...payments]);
-    setIsPaymentModalOpen(false);
   };
 
   const handleCreatePr = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeLegalEntity?.id) {
-      alert('يرجى تحديد الكيان القانوني أولاً');
+      setError('يرجى تحديد الكيان القانوني أولاً');
       return;
     }
-    const targetWh = prWarehouseId || hierarchy?.warehouses?.[0]?.id;
+    const entityWarehouses = (hierarchy?.warehouses || []).filter(
+      (w: any) => !w.legalEntityId || w.legalEntityId === activeLegalEntity.id
+    );
+    const targetWh = prWarehouseId || entityWarehouses[0]?.id;
     const targetItem = items.find((it) => it.id === prItemId) || items[0];
     if (!targetWh || !targetItem) {
-      alert('يرجى التأكد من وجود مستودع وصنف نشط');
+      setError('يرجى التأكد من وجود مستودع وصنف نشط تابعين للشركة الحالية');
       return;
     }
     try {
-      await apiClient.post('/api/v1/purchasing/requests', {
-        legalEntityId: activeLegalEntity.id,
-        warehouseId: targetWh,
-        requestNumber: `PR-${Date.now().toString(36).toUpperCase()}`,
-        neededByDate: prNeededByDate ? new Date(prNeededByDate).toISOString() : undefined,
-        notes: prNotes || undefined,
-        lines: [
-          {
-            itemId: targetItem.id,
-            uomId: targetItem.baseUomId,
-            requestedQty: (parseFloat(prQty) || 1).toFixed(4),
-            estimatedUnitCost: (parseFloat(prEstimatedCost) || 0).toFixed(4),
-          },
-        ],
-      });
+      const idemKey = generateIdempotencyKey('pr');
+      await apiClient.post(
+        '/api/v1/purchasing/requests',
+        {
+          legalEntityId: activeLegalEntity.id,
+          warehouseId: targetWh,
+          requestNumber: `PR-${Date.now().toString(36).toUpperCase()}`,
+          neededByDate: prNeededByDate ? new Date(prNeededByDate).toISOString() : undefined,
+          notes: prNotes || undefined,
+          lines: [
+            {
+              itemId: targetItem.id,
+              uomId: targetItem.baseUomId,
+              requestedQty: (parseFloat(prQty) || 1).toFixed(4),
+              estimatedUnitCost: (parseFloat(prEstimatedCost) || 0).toFixed(4),
+            },
+          ],
+        },
+        { idempotencyKey: idemKey }
+      );
       setIsPrModalOpen(false);
       setPrNotes('');
       setPrNeededByDate('');
       await loadPurchasing();
     } catch (err: any) {
-      alert(err?.message || 'فشل إنشاء طلب الشراء');
+      setError(err?.message || 'فشل إنشاء طلب الشراء');
     }
   };
 
@@ -457,8 +466,8 @@ export const PurchasingView = () => {
     );
   };
 
-  // New PO Form
-  const [supplierName, setSupplierName] = useState('شركة المراعي');
+  // New PO Form (requires real supplier UUID — zero fake local-state fallback)
+  const [supplierName, setSupplierName] = useState('');
   const [totalAmount, setTotalAmount] = useState('3200');
 
   const handleApprovePo = async (orderId: string) => {
@@ -466,59 +475,77 @@ export const PurchasingView = () => {
       await apiClient.post(`/api/v1/purchasing/orders/${orderId}/approve`, {});
       await loadPurchasing();
     } catch (err: any) {
-      alert(err?.message || 'فشل اعتماد أمر الشراء');
+      setError(err?.message || 'فشل اعتماد أمر الشراء');
     }
   };
 
   const handleCancelPo = async (orderId: string) => {
+    if (!window.confirm('هل أنت متأكد من إلغاء أمر الشراء؟ لا يمكن التراجع عن الإلغاء.')) return;
     try {
       await apiClient.post(`/api/v1/purchasing/orders/${orderId}/cancel`, {
         reason: 'إلغاء من واجهة المشتريات',
       });
       await loadPurchasing();
     } catch (err: any) {
-      alert(err?.message || 'فشل إلغاء أمر الشراء');
+      setError(err?.message || 'فشل إلغاء أمر الشراء');
     }
   };
 
   const handleQuickReceivePo = async (po: PurchaseOrder) => {
     if (!activeLegalEntity?.id || !po.supplierId) return;
-    const defaultWh = po.warehouseId || hierarchy?.warehouses?.[0]?.id;
+    const entityWarehouses = (hierarchy?.warehouses || []).filter(
+      (w: any) => !w.legalEntityId || w.legalEntityId === activeLegalEntity.id
+    );
+    const defaultWh = po.warehouseId || entityWarehouses[0]?.id;
     const defaultItem = items[0];
     if (!defaultWh || !defaultItem) {
-      alert('يرجى التأكد من وجود مستودع وصنف نشط');
+      setError('يرجى التأكد من وجود مستودع وصنف نشط');
       return;
     }
     try {
-      await apiClient.post('/api/v1/purchasing/receipts', {
-        legalEntityId: activeLegalEntity.id,
-        purchaseOrderId: po.id,
-        supplierId: po.supplierId,
-        warehouseId: defaultWh,
-        receiptNumber: `GRN-${Date.now().toString(36).toUpperCase()}`,
-        lines: [
-          {
-            itemId: defaultItem.id,
-            uomId: defaultItem.baseUomId,
-            receivedQty: '1.0000',
-            unitCost: '10.0000',
-          },
-        ],
-      });
+      const idemKey = generateIdempotencyKey(`grn-${po.id}`);
+      await apiClient.post(
+        '/api/v1/purchasing/receipts',
+        {
+          legalEntityId: activeLegalEntity.id,
+          purchaseOrderId: po.id,
+          supplierId: po.supplierId,
+          warehouseId: defaultWh,
+          receiptNumber: `GRN-${Date.now().toString(36).toUpperCase()}`,
+          lines: [
+            {
+              itemId: defaultItem.id,
+              uomId: defaultItem.baseUomId,
+              receivedQty: '1.0000',
+              unitCost: '10.0000',
+            },
+          ],
+        },
+        { idempotencyKey: idemKey }
+      );
       await loadPurchasing();
     } catch (err: any) {
-      alert(err?.message || 'فشل استلام البضاعة');
+      setError(err?.message || 'فشل استلام البضاعة');
     }
   };
 
   const handleCreatePo = async (e: React.FormEvent) => {
     e.preventDefault();
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(supplierName);
-    const defaultWh = hierarchy?.warehouses?.[0]?.id;
+    const entityWarehouses = (hierarchy?.warehouses || []).filter(
+      (w: any) => !activeLegalEntity?.id || !w.legalEntityId || w.legalEntityId === activeLegalEntity.id
+    );
+    const defaultWh = entityWarehouses[0]?.id;
     const defaultItem = items[0];
-    if (activeLegalEntity?.id && isUuid && defaultWh && defaultItem) {
-      try {
-        await apiClient.post('/api/v1/purchasing/orders', {
+    if (!activeLegalEntity?.id || !isUuid || !defaultWh || !defaultItem) {
+      setError('يرجى تحديد مورد صالح ومستودع وصنف نشطين قبل إنشاء أمر الشراء');
+      return;
+    }
+    try {
+      const idemKey = generateIdempotencyKey('po');
+      await apiClient.post(
+        '/api/v1/purchasing/orders',
+        {
           legalEntityId: activeLegalEntity.id,
           supplierId: supplierName,
           warehouseId: defaultWh,
@@ -531,27 +558,14 @@ export const PurchasingView = () => {
               unitPrice: ((parseFloat(totalAmount) || 100) / 10).toFixed(4),
             },
           ],
-        });
-        await loadPurchasing();
-        setIsModalOpen(false);
-        return;
-      } catch (err: any) {
-        alert(err?.message || 'فشل إنشاء أمر الشراء');
-        return;
-      }
+        },
+        { idempotencyKey: idemKey }
+      );
+      await loadPurchasing();
+      setIsModalOpen(false);
+    } catch (err: any) {
+      setError(err?.message || 'فشل إنشاء أمر الشراء');
     }
-    const newOrder: PurchaseOrder = {
-      id: `po-${Date.now()}`,
-      orderNumber: `PO-2026-00${orders.length + 82}`,
-      supplierName,
-      warehouseName: 'المستودع اللوجستي المشترك',
-      status: 'ISSUED',
-      itemCount: 3,
-      grandTotal: parseFloat(totalAmount) || 0,
-      orderDate: new Date().toISOString().slice(0, 10),
-    };
-    setOrders([newOrder, ...orders]);
-    setIsModalOpen(false);
   };
 
   return (

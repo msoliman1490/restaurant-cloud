@@ -1,4 +1,5 @@
 import { pgTable, uuid, varchar, timestamp, numeric, integer, boolean, text, uniqueIndex, index, date } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import { tenants, legalEntities, branches, warehouses } from './tenants.js';
 import { items, unitsOfMeasure } from './catalog.js';
 import { chartOfAccounts, journalEntries, paymentVouchers, receiptVouchers } from './finance.js';
@@ -30,6 +31,7 @@ export const businessPartners = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     createdBy: uuid('created_by'),
     updatedBy: uuid('updated_by'),
+    legacySupplierId: uuid('legacy_supplier_id'),
   },
   (table) => [
     index('idx_bp_tenant_id').on(table.tenantId),
@@ -37,6 +39,9 @@ export const businessPartners = pgTable(
     uniqueIndex('idx_bp_tenant_tax_id').on(table.tenantId, table.taxIdentificationNumber),
     uniqueIndex('idx_bp_tenant_crn').on(table.tenantId, table.commercialRegistrationNumber),
     uniqueIndex('uq_bp_tenant_id').on(table.id, table.tenantId),
+    uniqueIndex('uq_bp_legacy_supplier')
+      .on(table.tenantId, table.legacySupplierId)
+      .where(sql`${table.legacySupplierId} IS NOT NULL`),
   ]
 );
 
@@ -274,6 +279,7 @@ export const apInvoices = pgTable(
     paidAmount: numeric('paid_amount', { precision: 14, scale: 4 }).notNull().default('0.0000'),
     remainingAmount: numeric('remaining_amount', { precision: 14, scale: 4 }).notNull().default('0.0000'),
     journalEntryId: uuid('journal_entry_id').references(() => journalEntries.id),
+    legacySupplierInvoiceId: uuid('legacy_supplier_invoice_id'),
     notes: text('notes'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     createdBy: uuid('created_by'),
@@ -283,6 +289,9 @@ export const apInvoices = pgTable(
     index('idx_ap_invoices_partner').on(table.partnerId, table.status),
     uniqueIndex('uq_ap_invoices_ref').on(table.id, table.legalEntityId, table.tenantId),
     uniqueIndex('uq_ap_invoices_supplier_doc').on(table.legalEntityId, table.partnerId, table.supplierInvoiceNumber),
+    uniqueIndex('uq_ap_invoices_legacy_supplier_inv')
+      .on(table.tenantId, table.legacySupplierInvoiceId)
+      .where(sql`${table.legacySupplierInvoiceId} IS NOT NULL`),
   ]
 );
 

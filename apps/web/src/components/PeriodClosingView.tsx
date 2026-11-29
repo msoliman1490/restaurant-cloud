@@ -15,7 +15,8 @@ import {
   ChevronLeft,
   X,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { apiClient, generateIdempotencyKey } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useLocale } from '../context/LocaleContext';
 
@@ -70,11 +71,12 @@ interface PreCheckResult {
 }
 
 export const PeriodClosingView: React.FC = () => {
+  const { activeLegalEntity } = useAuth();
   const { showToast } = useToast();
   const { dir } = useLocale();
   const [activeTab, setActiveTab] = useState<ClosingTab>('periods');
   const [entities, setEntities] = useState<LegalEntityOption[]>([]);
-  const [selectedEntityId, setSelectedEntityId] = useState<string>('');
+  const [selectedEntityId, setSelectedEntityId] = useState<string>(activeLegalEntity?.id || '');
   const [fiscalYears, setFiscalYears] = useState<FiscalYearRow[]>([]);
   const [periods, setPeriods] = useState<FiscalPeriodRow[]>([]);
   const [periodsPage, setPeriodsPage] = useState(1);
@@ -149,13 +151,13 @@ export const PeriodClosingView: React.FC = () => {
       const res = await apiClient.get<any>('/legal-entities');
       const list: LegalEntityOption[] = res.data || res || [];
       setEntities(list);
-      if (list.length > 0 && !selectedEntityId) {
-        setSelectedEntityId(list[0].id);
+      if (list.length > 0) {
+        setSelectedEntityId((prev) => prev || list[0].id);
       }
     } catch (err: any) {
       showToast(err?.message || 'تعذر تحميل المنشآت القانونية', 'error');
     }
-  }, [selectedEntityId, showToast]);
+  }, [showToast]);
 
   const loadYearsAndPeriods = useCallback(async () => {
     if (!selectedEntityId) return;
@@ -171,15 +173,15 @@ export const PeriodClosingView: React.FC = () => {
       const pRows: FiscalPeriodRow[] = pRes.data || [];
       setPeriods(pRows);
       setPeriodsTotalPages(pRes.totalPages || 1);
-      if (pRows.length > 0 && !selectedPeriod) {
-        setSelectedPeriod(pRows[0]);
+      if (pRows.length > 0) {
+        setSelectedPeriod((prev) => prev || pRows[0]);
       }
     } catch (err: any) {
       showToast(err?.message || 'تعذر تحميل الفترات المالية', 'error');
     } finally {
       setLoading(false);
     }
-  }, [selectedEntityId, periodsPage, selectedPeriod, showToast]);
+  }, [selectedEntityId, periodsPage, showToast]);
 
   const loadClosingLogs = useCallback(async () => {
     if (!selectedEntityId) return;
@@ -292,38 +294,54 @@ export const PeriodClosingView: React.FC = () => {
   };
 
   const handleClosePeriod = async () => {
-    if (!closeTarget) return;
+    if (!closeTarget || loading) return;
+    setLoading(true);
     try {
-      await apiClient.post(`/api/v1/accounting/fiscal-periods/${closeTarget.id}/close`, {
-        notes: closeNotes || undefined,
-        idempotencyKey: `close-${closeTarget.id}-${Date.now()}`,
-      });
+      const idemKey = generateIdempotencyKey(`close-${closeTarget.id}`);
+      await apiClient.post(
+        `/api/v1/accounting/fiscal-periods/${closeTarget.id}/close`,
+        {
+          notes: closeNotes || undefined,
+          idempotencyKey: idemKey,
+        },
+        { idempotencyKey: idemKey }
+      );
       setShowCloseModal(false);
       setCloseNotes('');
       showToast('تم إقفال الفترة المالية بنجاح', 'success');
       await loadYearsAndPeriods();
     } catch (err: any) {
       showToast(err?.message || 'فشل إقفال الفترة المالية', 'error');
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleReopenPeriod = async () => {
-    if (!reopenTarget) return;
+    if (!reopenTarget || loading) return;
     if (reopenReason.trim().length < 5) {
       showToast('يجب إدخال سبب إعادة الفتح (5 أحرف على الأقل)', 'error');
       return;
     }
+    setLoading(true);
     try {
-      await apiClient.post(`/api/v1/accounting/fiscal-periods/${reopenTarget.id}/reopen`, {
-        reason: reopenReason.trim(),
-        idempotencyKey: `reopen-${reopenTarget.id}-${Date.now()}`,
-      });
+      const idemKey = generateIdempotencyKey(`reopen-${reopenTarget.id}`);
+      await apiClient.post(
+        `/api/v1/accounting/fiscal-periods/${reopenTarget.id}/reopen`,
+        {
+          reason: reopenReason.trim(),
+          idempotencyKey: idemKey,
+        },
+        { idempotencyKey: idemKey }
+      );
       setShowReopenModal(false);
       setReopenReason('');
       showToast('تمت إعادة فتح الفترة المالية وتسجيل السبب في سجل الرقابة', 'success');
       await loadYearsAndPeriods();
     } catch (err: any) {
       showToast(err?.message || 'تعذر إعادة فتح الفترة المالية', 'error');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -342,52 +360,77 @@ export const PeriodClosingView: React.FC = () => {
   };
 
   const handleCloseFiscalYear = async () => {
-    if (!fyCloseTarget) return;
+    if (!fyCloseTarget || loading) return;
+    setLoading(true);
     try {
-      await apiClient.post(`/api/v1/accounting/fiscal-years/${fyCloseTarget.id}/close`, {
-        autoOpenNextYear: fyAutoOpenNext,
-        notes: fyCloseNotes || undefined,
-        idempotencyKey: `fy-close-${fyCloseTarget.id}-${Date.now()}`,
-      });
+      const idemKey = generateIdempotencyKey(`fy-close-${fyCloseTarget.id}`);
+      await apiClient.post(
+        `/api/v1/accounting/fiscal-years/${fyCloseTarget.id}/close`,
+        {
+          autoOpenNextYear: fyAutoOpenNext,
+          notes: fyCloseNotes || undefined,
+          idempotencyKey: idemKey,
+        },
+        { idempotencyKey: idemKey }
+      );
       setFyCloseTarget(null);
       setFyCloseNotes('');
       showToast('تم إقفال السنة المالية بنجاح وترحيل صافي النتيجة للأرباح المبقاة', 'success');
       await loadYearsAndPeriods();
     } catch (err: any) {
       showToast(err?.message || 'تعذر إقفال السنة المالية', 'error');
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleOpenNextFiscalYear = async (fy: FiscalYearRow) => {
+    if (loading) return;
+    setLoading(true);
     try {
-      await apiClient.post(`/api/v1/accounting/fiscal-years/${fy.id}/open-next`, {
-        generateMonthlyPeriods: true,
-        idempotencyKey: `fy-open-next-${fy.id}-${Date.now()}`,
-      });
+      const idemKey = generateIdempotencyKey(`fy-open-next-${fy.id}`);
+      await apiClient.post(
+        `/api/v1/accounting/fiscal-years/${fy.id}/open-next`,
+        {
+          generateMonthlyPeriods: true,
+          idempotencyKey: idemKey,
+        },
+        { idempotencyKey: idemKey }
+      );
       showToast('تم فتح السنة المالية التالية وترحيل الأرصدة الافتتاحية بنجاح', 'success');
       await loadYearsAndPeriods();
     } catch (err: any) {
       showToast(err?.message || 'تعذر فتح السنة المالية التالية', 'error');
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleReopenFiscalYear = async () => {
-    if (!fyReopenTarget) return;
+    if (!fyReopenTarget || loading) return;
     if (fyReopenReason.trim().length < 10) {
       showToast('سبب إعادة فتح السنة المالية يجب أن لا يقل عن 10 أحرف', 'error');
       return;
     }
+    setLoading(true);
     try {
-      await apiClient.post(`/api/v1/accounting/fiscal-years/${fyReopenTarget.id}/reopen`, {
-        reason: fyReopenReason.trim(),
-        idempotencyKey: `fy-reopen-${fyReopenTarget.id}-${Date.now()}`,
-      });
+      const idemKey = generateIdempotencyKey(`fy-reopen-${fyReopenTarget.id}`);
+      await apiClient.post(
+        `/api/v1/accounting/fiscal-years/${fyReopenTarget.id}/reopen`,
+        {
+          reason: fyReopenReason.trim(),
+          idempotencyKey: idemKey,
+        },
+        { idempotencyKey: idemKey }
+      );
       setFyReopenTarget(null);
       setFyReopenReason('');
       showToast('تمت إعادة فتح السنة المالية وعكس قيد الإقفال بقيد عكسي معتمد', 'success');
       await loadYearsAndPeriods();
     } catch (err: any) {
       showToast(err?.message || 'تعذر إعادة فتح السنة المالية', 'error');
+    } finally {
+      setLoading(false);
     }
   };
 

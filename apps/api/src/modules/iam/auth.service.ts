@@ -1,6 +1,7 @@
 import {
   Injectable,
   UnauthorizedException,
+  ForbiddenException,
   NotFoundException,
   ConflictException,
   BadRequestException,
@@ -14,6 +15,11 @@ import {
   users,
   userMemberships,
   tenants,
+  groups,
+  legalEntities,
+  branches,
+  warehouses,
+  devices,
   roles,
   membershipScopes,
   permissions,
@@ -32,7 +38,7 @@ import {
   VerifyContactRequest,
 } from '@restaurant-cloud/shared-contracts';
 import { TenantContext, TenantStatus } from '@restaurant-cloud/domain-kernel';
-import { eq, and, or, isNull, desc, gt } from 'drizzle-orm';
+import { eq, and, or, isNull, desc, gt, inArray } from 'drizzle-orm';
 
 @Injectable()
 export class AuthService {
@@ -433,8 +439,208 @@ export class AuthService {
     };
   }
 
+  private isPermissionCovered(callerPerms: string[], requiredPerm: string): boolean {
+    if (callerPerms.includes('*')) return true;
+    if (callerPerms.includes(requiredPerm)) return true;
+    const parts = requiredPerm.split('.');
+    if (parts.length >= 2) {
+      if (callerPerms.includes(`${parts[0]}.manage`)) return true;
+      if (parts.length === 3 && callerPerms.includes(`${parts[0]}.${parts[1]}.manage`)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async assertValidAssignableRole(tx: any, context: TenantContext, roleId: string): Promise<void> {
+    const [role] = await tx
+      .select()
+      .from(roles)
+      .where(
+        and(
+          eq(roles.id, roleId),
+          or(eq(roles.tenantId, context.tenantId), isNull(roles.tenantId))
+        )
+      )
+      .limit(1);
+
+    if (!role) {
+      throw new BadRequestException(`الدور المحدد غير صالح أو لا يتبع هذه المنشأة (${roleId}).`);
+    }
+
+    const callerPerms = context.scopes ?? [];
+    if (callerPerms.includes('*')) {
+      return;
+    }
+
+    const targetPerms = await tx
+      .select({ code: permissions.code })
+      .from(rolePermissions)
+      .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
+      .where(eq(rolePermissions.roleId, role.id));
+
+    for (const p of targetPerms) {
+      if (p.code === '*' || !this.isPermissionCovered(callerPerms, p.code)) {
+        throw new ForbiddenException(
+          `لا يمكنك إسناد دور يحتوي على صلاحيات لا تملكها (${p.code}).`
+        );
+      }
+    }
+  }
+
+  private async assertValidScopesForTenant(
+    tx: any,
+    context: TenantContext,
+    scopeList?: Array<{ scopeType: string; scopeId: string }>
+  ): Promise<void> {
+    if (!scopeList || scopeList.length === 0) return;
+
+    const callerPerms = context.scopes ?? [];
+    const isWildcard = callerPerms.includes('*');
+    const callerUserScopes = (context.userScopes ?? []).filter(
+      (s: any) => (s.accessMode ?? 'ALLOW').toUpperCase() !== 'DENY'
+    );
+    const callerHasTenantScope =
+      isWildcard ||
+      callerUserScopes.some((s: any) => s.scopeType === 'GLOBAL' || s.scopeType === 'TENANT');
+
+    for (const sc of scopeList) {
+      const sType = String(sc.scopeType).toUpperCase();
+      const sId = sc.scopeId;
+
+      if (sType === 'GLOBAL') {
+        throw new ForbiddenException('لا يمكن إسناد نطاق GLOBAL من واجهة المستأجر.');
+      }
+
+      if (sType === 'TENANT') {
+        if (sId !== context.tenantId) {
+          throw new BadRequestException(`نطاق المستأجر غير صالح (${sId}).`);
+        }
+        if (!callerHasTenantScope) {
+          throw new ForbiddenException('لا تملك صلاحية إسناد نطاق على مستوى المستأجر بالكامل.');
+        }
+        continue;
+      }
+
+      if (sType === 'GROUP') {
+        const [grp] = await tx
+          .select({ id: groups.id })
+          .from(groups)
+          .where(and(eq(groups.id, sId), eq(groups.tenantId, context.tenantId)))
+          .limit(1);
+        if (!grp) throw new BadRequestException(`المجموعة المحددة لا تتبع هذا المستأجر (${sId}).`);
+        if (!callerHasTenantScope) {
+          throw new ForbiddenException(`لا تملك صلاحية إسناد نطاق للمجموعة (${sId}).`);
+        }
+      } else if (sType === 'LEGAL_ENTITY') {
+        const [le] = await tx
+          .select({ id: legalEntities.id })
+          .from(legalEntities)
+          .where(and(eq(legalEntities.id, sId), eq(legalEntities.tenantId, context.tenantId)))
+          .limit(1);
+        if (!le) throw new BadRequestException(`الشركة القانونية لا تتبع هذا المستأجر (${sId}).`);
+        if (
+          !callerHasTenantScope &&
+          !callerUserScopes.some(
+            (cs: any) => cs.scopeType === 'LEGAL_ENTITY' && (cs.scopeEntityId || cs.scopeId) === sId
+          )
+        ) {
+          throw new ForbiddenException(`لا تملك صلاحية إسناد نطاق للشركة القانونية (${sId}).`);
+        }
+      } else if (sType === 'BRANCH') {
+        const [br] = await tx
+          .select({ id: branches.id, legalEntityId: branches.legalEntityId })
+          .from(branches)
+          .where(and(eq(branches.id, sId), eq(branches.tenantId, context.tenantId)))
+          .limit(1);
+        if (!br) throw new BadRequestException(`الفرع المحدد لا يتبع هذا المستأجر (${sId}).`);
+        if (
+          !callerHasTenantScope &&
+          !callerUserScopes.some(
+            (cs: any) =>
+              (cs.scopeType === 'LEGAL_ENTITY' && (cs.scopeEntityId || cs.scopeId) === br.legalEntityId) ||
+              (cs.scopeType === 'BRANCH' && (cs.scopeEntityId || cs.scopeId) === sId)
+          )
+        ) {
+          throw new ForbiddenException(`لا تملك صلاحية إسناد نطاق للفرع (${sId}).`);
+        }
+      } else if (sType === 'WAREHOUSE') {
+        const [wh] = await tx
+          .select({ id: warehouses.id, legalEntityId: warehouses.legalEntityId, branchId: warehouses.branchId })
+          .from(warehouses)
+          .where(and(eq(warehouses.id, sId), eq(warehouses.tenantId, context.tenantId)))
+          .limit(1);
+        if (!wh) throw new BadRequestException(`المستودع المحدد لا يتبع هذا المستأجر (${sId}).`);
+        if (
+          !callerHasTenantScope &&
+          !callerUserScopes.some(
+            (cs: any) =>
+              (wh.legalEntityId && cs.scopeType === 'LEGAL_ENTITY' && (cs.scopeEntityId || cs.scopeId) === wh.legalEntityId) ||
+              (wh.branchId && cs.scopeType === 'BRANCH' && (cs.scopeEntityId || cs.scopeId) === wh.branchId) ||
+              (cs.scopeType === 'WAREHOUSE' && (cs.scopeEntityId || cs.scopeId) === sId)
+          )
+        ) {
+          throw new ForbiddenException(`لا تملك صلاحية إسناد نطاق للمستودع (${sId}).`);
+        }
+      } else if (sType === 'DEVICE') {
+        const [dev] = await tx
+          .select({ id: devices.id, legalEntityId: devices.legalEntityId, branchId: devices.branchId })
+          .from(devices)
+          .where(and(eq(devices.id, sId), eq(devices.tenantId, context.tenantId)))
+          .limit(1);
+        if (!dev) throw new BadRequestException(`الجهاز المحدد لا يتبع هذا المستأجر (${sId}).`);
+        if (
+          !callerHasTenantScope &&
+          !callerUserScopes.some(
+            (cs: any) =>
+              (dev.legalEntityId && cs.scopeType === 'LEGAL_ENTITY' && (cs.scopeEntityId || cs.scopeId) === dev.legalEntityId) ||
+              (dev.branchId && cs.scopeType === 'BRANCH' && (cs.scopeEntityId || cs.scopeId) === dev.branchId)
+          )
+        ) {
+          throw new ForbiddenException(`لا تملك صلاحية إسناد نطاق للجهاز (${sId}).`);
+        }
+      } else {
+        throw new BadRequestException(`نوع النطاق غير مدعوم (${sc.scopeType}).`);
+      }
+    }
+  }
+
+  private async assertCanModifyTargetMembership(
+    tx: any,
+    context: TenantContext,
+    targetUserId: string,
+    targetCurrentRoleId: string
+  ): Promise<void> {
+    if (targetUserId === context.userId) {
+      throw new ForbiddenException('لا يمكنك تعديل صلاحياتك أو حالة حسابك بنفسك.');
+    }
+
+    const callerPerms = context.scopes ?? [];
+    if (callerPerms.includes('*')) return;
+
+    const currentTargetPerms = await tx
+      .select({ code: permissions.code })
+      .from(rolePermissions)
+      .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
+      .where(eq(rolePermissions.roleId, targetCurrentRoleId));
+
+    for (const p of currentTargetPerms) {
+      if (p.code === '*' || !this.isPermissionCovered(callerPerms, p.code)) {
+        throw new ForbiddenException(
+          'لا يمكنك تعديل مستخدم يمتلك صلاحيات أعلى من صلاحياتك.'
+        );
+      }
+    }
+  }
+
   async createUser(context: TenantContext, dto: CreateUserRequest) {
     const db = this.dbService.db;
+
+    // Validate role ownership, privilege subset & scope ownership BEFORE creating user/membership
+    await this.dbService.withTenantContext(context, async (tx) => {
+      await this.assertValidAssignableRole(tx, context, dto.roleId);
+      await this.assertValidScopesForTenant(tx, context, dto.scopes);
+    });
 
     // Check if user exists or create
     let [existingUser] = await db
@@ -626,6 +832,8 @@ export class AuthService {
 
       if (!existing) throw new NotFoundException(`User '${userId}' not found in organization`);
 
+      await this.assertCanModifyTargetMembership(tx, context, userId, existing.roleId);
+
       const [updated] = await tx
         .update(userMemberships)
         .set({ status: dto.status })
@@ -665,13 +873,19 @@ export class AuthService {
 
       if (!membership) throw new NotFoundException(`User '${userId}' not found in organization`);
 
-      // Update role if provided
+      await this.assertCanModifyTargetMembership(tx, context, userId, membership.roleId);
+
+      // Validate target role ownership & privilege subset
       if (dto.roleId && dto.roleId !== membership.roleId) {
+        await this.assertValidAssignableRole(tx, context, dto.roleId);
         await tx
           .update(userMemberships)
           .set({ roleId: dto.roleId })
           .where(eq(userMemberships.id, membership.id));
       }
+
+      // Validate all requested scopes belong to this tenant & caller's authority
+      await this.assertValidScopesForTenant(tx, context, dto.scopes);
 
       // Replace scopes
       await tx
@@ -712,34 +926,35 @@ export class AuthService {
    * Lists roles available to this tenant (system roles + tenant custom roles)
    */
   async listRoles(context: TenantContext) {
-    const db = this.dbService.db;
-    const roleList = await db
-      .select()
-      .from(roles)
-      .where(or(eq(roles.tenantId, context.tenantId), isNull(roles.tenantId)));
+    return await this.dbService.withTenantContext(context, async (tx) => {
+      const roleList = await tx
+        .select()
+        .from(roles)
+        .where(or(eq(roles.tenantId, context.tenantId), isNull(roles.tenantId)));
 
-    const result = await Promise.all(
-      roleList.map(async (r) => {
-        const perms = await db
-          .select({
-            id: permissions.id,
-            code: permissions.code,
-            resource: permissions.resource,
-            action: permissions.action,
-            description: permissions.description,
-          })
-          .from(rolePermissions)
-          .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
-          .where(eq(rolePermissions.roleId, r.id));
+      const result = await Promise.all(
+        roleList.map(async (r) => {
+          const perms = await tx
+            .select({
+              id: permissions.id,
+              code: permissions.code,
+              resource: permissions.resource,
+              action: permissions.action,
+              description: permissions.description,
+            })
+            .from(rolePermissions)
+            .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
+            .where(eq(rolePermissions.roleId, r.id));
 
-        return {
-          ...r,
-          permissions: perms,
-        };
-      })
-    );
+          return {
+            ...r,
+            permissions: perms,
+          };
+        })
+      );
 
-    return result;
+      return result;
+    });
   }
 
   /**
@@ -747,6 +962,32 @@ export class AuthService {
    */
   async createRole(context: TenantContext, dto: CreateRoleRequest) {
     return await this.dbService.withTenantContext(context, async (tx) => {
+      const uniquePermIds = Array.from(new Set(dto.permissionIds ?? []));
+      if (uniquePermIds.length > 0) {
+        const resolvedPerms = await tx
+          .select({ id: permissions.id, code: permissions.code })
+          .from(permissions)
+          .where(inArray(permissions.id, uniquePermIds));
+
+        if (resolvedPerms.length !== uniquePermIds.length) {
+          throw new BadRequestException('أحد معرفات الصلاحيات المطلوبة غير موجود.');
+        }
+
+        const callerPerms = context.scopes ?? [];
+        const callerIsWildcard = callerPerms.includes('*');
+
+        for (const perm of resolvedPerms) {
+          if (perm.code === '*') {
+            throw new ForbiddenException('لا يمكن إسناد صلاحية الجوكر (*) إلى أدوار مخصصة.');
+          }
+          if (!callerIsWildcard && !this.isPermissionCovered(callerPerms, perm.code)) {
+            throw new ForbiddenException(
+              `لا يمكنك إنشاء دور بصلاحية لا تملكها (${perm.code}).`
+            );
+          }
+        }
+      }
+
       const [role] = await tx
         .insert(roles)
         .values({
@@ -759,7 +1000,7 @@ export class AuthService {
 
       if (!role) throw new Error('Failed to create role');
 
-      for (const permId of dto.permissionIds) {
+      for (const permId of uniquePermIds) {
         await tx.insert(rolePermissions).values({
           roleId: role.id,
           permissionId: permId,
@@ -784,6 +1025,7 @@ export class AuthService {
    */
   async listPermissions() {
     const db = this.dbService.db;
-    return await db.select().from(permissions);
+    const rows = await db.select().from(permissions);
+    return rows.filter((p) => p.code !== '*');
   }
 }

@@ -28,7 +28,8 @@ async function bootstrap() {
 
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
-    fastifyAdapter
+    fastifyAdapter,
+    { rawBody: true }
   );
 
   // 1. Enable Global Exception Filter for sanitization and structured responses
@@ -37,9 +38,12 @@ async function bootstrap() {
   // 2. Enable Graceful Shutdown Hooks to cleanly drain DB pools on SIGTERM/SIGINT
   app.enableShutdownHooks();
 
-  // 3. Strict CORS Configuration
+  // 3. Strict CORS Configuration (fail-fast in production if CORS_ORIGINS is missing)
+  if (process.env.NODE_ENV === 'production' && !process.env.CORS_ORIGINS?.trim()) {
+    throw new Error('CRITICAL SECURITY: CORS_ORIGINS environment variable is mandatory in production.');
+  }
   const allowedOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(',').map((o) => o.trim())
+    ? process.env.CORS_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
     : ['http://localhost:3000', 'http://localhost:3001', 'http://127.0.0.1:3000', 'http://127.0.0.1:3001'];
 
   app.enableCors({

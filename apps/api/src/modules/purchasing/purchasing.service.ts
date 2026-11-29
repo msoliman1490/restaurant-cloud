@@ -22,7 +22,14 @@ import {
   purchaseReturnLines,
   supplierBalances,
   supplierPayments,
+  suppliers,
+  businessPartners,
+  partnerRoles,
+  partnerBalances,
+  apInvoices,
   items,
+  accountMappings,
+  chartOfAccounts,
 } from '@restaurant-cloud/database';
 import {
   CreatePurchaseRequest,
@@ -1127,6 +1134,70 @@ export class PurchasingService {
         );
       }
 
+      // 3. Perpetual Inventory GRNI Accrual (Dr INVENTORY / Cr GRNI) when GRNI mapping or 214000 exists
+      const totalGrnValue = dto.lines.reduce(
+        (sum, l) => sum + parseFloat(l.receivedQty || '0') * parseFloat(l.unitCost || '0'),
+        0
+      );
+      if (totalGrnValue > 0.0001) {
+        const [grniMapping] = await tx
+          .select({ id: accountMappings.id })
+          .from(accountMappings)
+          .where(
+            and(
+              eq(accountMappings.tenantId, context.tenantId),
+              eq(accountMappings.legalEntityId, dto.legalEntityId),
+              eq(accountMappings.mappingKey, DefaultAccountMappingKey.GRNI),
+              eq(accountMappings.isActive, true)
+            )
+          )
+          .limit(1);
+        const [grniAccount] = grniMapping
+          ? [grniMapping]
+          : await tx
+              .select({ id: chartOfAccounts.id })
+              .from(chartOfAccounts)
+              .where(
+                and(
+                  eq(chartOfAccounts.tenantId, context.tenantId),
+                  eq(chartOfAccounts.legalEntityId, dto.legalEntityId),
+                  eq(chartOfAccounts.accountCode, '214000'),
+                  eq(chartOfAccounts.status, 'ACTIVE'),
+                  eq(chartOfAccounts.isPostable, true)
+                )
+              )
+              .limit(1);
+
+        if (grniAccount) {
+          await this.postingEngineService.postEntry(
+            context,
+            {
+              legalEntityId: dto.legalEntityId,
+              journalNumber: `JV-GRN-${dto.receiptNumber}`,
+              journalType: JournalType.GENERAL,
+              sourceType: 'goods_receipt',
+              sourceId: grn.id,
+              description: `استلام بضاعة (GRNI) - سند استلام ${dto.receiptNumber}`,
+              lines: [
+                {
+                  mappingKey: DefaultAccountMappingKey.INVENTORY,
+                  debit: totalGrnValue.toFixed(4),
+                  credit: '0.0000',
+                  description: `مخزون وارد - سند استلام ${dto.receiptNumber}`,
+                },
+                {
+                  mappingKey: DefaultAccountMappingKey.GRNI,
+                  debit: '0.0000',
+                  credit: totalGrnValue.toFixed(4),
+                  description: `بضاعة مستلمة غير مفوترة (GRNI) - ${dto.receiptNumber}`,
+                },
+              ],
+            },
+            tx
+          );
+        }
+      }
+
       // Update PO Status if linked
       if (dto.purchaseOrderId) {
         const poLines = await tx
@@ -1425,14 +1496,52 @@ export class PurchasingService {
         });
       }
 
-      // Post Supplier Invoice Journal Entry via PostingEngine (Dr Inventory, Dr VAT Input, Cr Accounts Payable)
+      // Post Supplier Invoice Journal Entry via PostingEngine
+      // When linked to a GRN and GRNI account is configured, clear GRNI instead of double-debiting INVENTORY
+      let debitInventoryOrGrniKey: DefaultAccountMappingKey = DefaultAccountMappingKey.INVENTORY;
+      if (dto.goodsReceiptId) {
+        const [grniCheck] = await tx
+          .select({ id: accountMappings.id })
+          .from(accountMappings)
+          .where(
+            and(
+              eq(accountMappings.tenantId, context.tenantId),
+              eq(accountMappings.legalEntityId, dto.legalEntityId),
+              eq(accountMappings.mappingKey, DefaultAccountMappingKey.GRNI),
+              eq(accountMappings.isActive, true)
+            )
+          )
+          .limit(1);
+        const [grniCoa] = grniCheck
+          ? [grniCheck]
+          : await tx
+              .select({ id: chartOfAccounts.id })
+              .from(chartOfAccounts)
+              .where(
+                and(
+                  eq(chartOfAccounts.tenantId, context.tenantId),
+                  eq(chartOfAccounts.legalEntityId, dto.legalEntityId),
+                  eq(chartOfAccounts.accountCode, '214000'),
+                  eq(chartOfAccounts.status, 'ACTIVE'),
+                  eq(chartOfAccounts.isPostable, true)
+                )
+              )
+              .limit(1);
+        if (grniCoa) {
+          debitInventoryOrGrniKey = DefaultAccountMappingKey.GRNI;
+        }
+      }
+
       const invoiceJournalLines: any[] = [
         {
-          mappingKey: DefaultAccountMappingKey.INVENTORY,
+          mappingKey: debitInventoryOrGrniKey,
           debit: subtotal.toFixed(4),
           credit: '0.0000',
           currency: dto.currency || 'SAR',
-          description: `Supplier Invoice ${dto.invoiceNumber} Inventory`,
+          description:
+            debitInventoryOrGrniKey === DefaultAccountMappingKey.GRNI
+              ? `Supplier Invoice ${dto.invoiceNumber} GRNI Clearing`
+              : `Supplier Invoice ${dto.invoiceNumber} Inventory`,
         },
       ];
       if (taxTotal > 0.0001) {
@@ -1444,9 +1553,87 @@ export class PurchasingService {
           description: `Supplier Invoice ${dto.invoiceNumber} VAT Input`,
         });
       }
+      // Unify with Authoritative AP Subledger (business_partners + ap_invoices + partner_balances)
+      let vendorPartnerId: string | null = null;
+      const [existingBp] = await tx
+        .select({ id: businessPartners.id })
+        .from(businessPartners)
+        .where(
+          and(
+            eq(businessPartners.tenantId, context.tenantId),
+            eq(businessPartners.legacySupplierId, dto.supplierId)
+          )
+        )
+        .limit(1);
+
+      if (existingBp) {
+        vendorPartnerId = existingBp.id;
+      } else {
+        const [supRow] = await tx
+          .select()
+          .from(suppliers)
+          .where(and(eq(suppliers.tenantId, context.tenantId), eq(suppliers.id, dto.supplierId)))
+          .limit(1);
+        if (supRow) {
+          const cleanVat =
+            supRow.vatNumber && supRow.vatNumber.trim().length > 0 && supRow.vatNumber.trim().length <= 15
+              ? supRow.vatNumber.trim()
+              : null;
+          let matchedByVat: { id: string } | undefined;
+          if (cleanVat) {
+            const [vatRow] = await tx
+              .select({ id: businessPartners.id })
+              .from(businessPartners)
+              .where(
+                and(
+                  eq(businessPartners.tenantId, context.tenantId),
+                  eq(businessPartners.taxIdentificationNumber, cleanVat)
+                )
+              )
+              .limit(1);
+            matchedByVat = vatRow;
+          }
+          if (matchedByVat) {
+            vendorPartnerId = matchedByVat.id;
+            await tx
+              .update(businessPartners)
+              .set({ legacySupplierId: supRow.id, updatedAt: new Date() })
+              .where(eq(businessPartners.id, matchedByVat.id));
+          } else {
+            const [createdBp] = await tx
+              .insert(businessPartners)
+              .values({
+                tenantId: context.tenantId,
+                partnerNumber: `BP-SUP-${(supRow.code || supRow.id.slice(0, 8)).slice(0, 30)}-${supRow.id.slice(0, 6)}`,
+                partnerType: 'CORPORATE',
+                legalNameAr: supRow.name,
+                legalNameEn: supRow.name,
+                taxIdentificationNumber: cleanVat,
+                primaryPhone: supRow.phone,
+                primaryEmail: supRow.email,
+                legacySupplierId: supRow.id,
+                isActive: true,
+              })
+              .returning({ id: businessPartners.id });
+            if (createdBp) {
+              vendorPartnerId = createdBp.id;
+              await tx
+                .insert(partnerRoles)
+                .values({
+                  tenantId: context.tenantId,
+                  partnerId: createdBp.id,
+                  roleType: 'VENDOR',
+                })
+                .onConflictDoNothing();
+            }
+          }
+        }
+      }
+
       invoiceJournalLines.push({
         mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
-        partnerRole: 'SUPPLIER',
+        partnerId: vendorPartnerId,
+        partnerRole: 'VENDOR',
         subledgerDocumentType: 'SUPPLIER_INVOICE',
         subledgerDocumentId: invoice.id,
         debit: '0.0000',
@@ -1455,7 +1642,7 @@ export class PurchasingService {
         description: `AP Liability for Invoice ${dto.invoiceNumber}`,
       });
 
-      await this.postingEngineService.postEntry(
+      const glEntry = await this.postingEngineService.postEntry(
         context,
         {
           legalEntityId: dto.legalEntityId,
@@ -1469,6 +1656,78 @@ export class PurchasingService {
         },
         tx
       );
+
+      // Write authoritative ap_invoices + partner_balances row (single AP source of truth)
+      if (vendorPartnerId) {
+        const invDateStr = new Date(dto.invoiceDate).toISOString().slice(0, 10);
+        const dueDateStr = dto.dueDate ? new Date(dto.dueDate).toISOString().slice(0, 10) : invDateStr;
+        const curr = dto.currency || 'SAR';
+        const resolvedSupplierDocNum =
+          dto.invoiceNumber && dto.invoiceNumber !== 'AUTO' ? dto.invoiceNumber : allocatedInvoiceNumber;
+        await tx
+          .insert(apInvoices)
+          .values({
+            tenantId: context.tenantId,
+            legalEntityId: dto.legalEntityId,
+            partnerId: vendorPartnerId,
+            supplierInvoiceNumber: resolvedSupplierDocNum,
+            internalNumber: allocatedInvoiceNumber,
+            invoiceType: 'STANDARD',
+            status: 'POSTED',
+            purchaseOrderId: dto.purchaseOrderId || null,
+            goodsReceiptId: dto.goodsReceiptId || null,
+            invoiceDate: invDateStr,
+            dueDate: dueDateStr,
+            currency: curr,
+            subtotal: subtotal.toFixed(4),
+            taxAmount: taxTotal.toFixed(4),
+            grandTotal: grandTotal.toFixed(4),
+            paidAmount: '0.0000',
+            remainingAmount: grandTotal.toFixed(4),
+            journalEntryId: glEntry.id,
+            legacySupplierInvoiceId: invoice.id,
+            notes: dto.notes || null,
+            createdBy: context.userId,
+          })
+          .onConflictDoNothing();
+
+        // Atomic upsert-then-lock prevents concurrent first-invoice unique constraint races
+        await tx
+          .insert(partnerBalances)
+          .values({
+            tenantId: context.tenantId,
+            legalEntityId: dto.legalEntityId,
+            partnerId: vendorPartnerId,
+            currency: curr,
+            vendorBalance: '0.0000',
+          })
+          .onConflictDoNothing();
+
+        const [existingPb] = await tx
+          .select()
+          .from(partnerBalances)
+          .where(
+            and(
+              eq(partnerBalances.tenantId, context.tenantId),
+              eq(partnerBalances.legalEntityId, dto.legalEntityId),
+              eq(partnerBalances.partnerId, vendorPartnerId),
+              eq(partnerBalances.currency, curr)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (existingPb) {
+          await tx
+            .update(partnerBalances)
+            .set({
+              vendorBalance: (parseFloat(existingPb.vendorBalance) + grandTotal).toFixed(4),
+              lastTransactionAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(partnerBalances.id, existingPb.id));
+        }
+      }
 
       await this.auditService.log(
         {
@@ -1705,6 +1964,56 @@ export class PurchasingService {
         });
       }
 
+      // Resolve authoritative VENDOR business_partner and decrement partner_balances atomically
+      const [retBp] = await tx
+        .select({ id: businessPartners.id })
+        .from(businessPartners)
+        .where(
+          and(
+            eq(businessPartners.tenantId, context.tenantId),
+            eq(businessPartners.legacySupplierId, dto.supplierId)
+          )
+        )
+        .limit(1);
+
+      if (retBp && totalReturnAmount > 0.0001) {
+        await tx
+          .insert(partnerBalances)
+          .values({
+            tenantId: context.tenantId,
+            legalEntityId: dto.legalEntityId,
+            partnerId: retBp.id,
+            currency: 'SAR',
+            vendorBalance: '0.0000',
+          })
+          .onConflictDoNothing();
+
+        const [retPb] = await tx
+          .select()
+          .from(partnerBalances)
+          .where(
+            and(
+              eq(partnerBalances.tenantId, context.tenantId),
+              eq(partnerBalances.legalEntityId, dto.legalEntityId),
+              eq(partnerBalances.partnerId, retBp.id),
+              eq(partnerBalances.currency, 'SAR')
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (retPb) {
+          await tx
+            .update(partnerBalances)
+            .set({
+              vendorBalance: (parseFloat(retPb.vendorBalance) - totalReturnAmount).toFixed(4),
+              lastTransactionAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(partnerBalances.id, retPb.id));
+        }
+      }
+
       // Post Purchase Return Journal Entry via PostingEngine (Dr Accounts Payable, Cr Inventory)
       if (totalReturnAmount > 0.0001) {
         await this.postingEngineService.postEntry(
@@ -1719,7 +2028,8 @@ export class PurchasingService {
             lines: [
               {
                 mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
-                partnerRole: 'SUPPLIER',
+                partnerId: retBp?.id ?? null,
+                partnerRole: 'VENDOR',
                 subledgerDocumentType: 'PURCHASE_RETURN',
                 subledgerDocumentId: ret.id,
                 debit: totalReturnAmount.toFixed(4),
@@ -1918,6 +2228,71 @@ export class PurchasingService {
           .where(eq(supplierInvoices.id, targetInvoice.id));
       }
 
+      // 6b. Sync authoritative AP subledger (ap_invoices + partner_balances)
+      const [payBp] = await tx
+        .select({ id: businessPartners.id })
+        .from(businessPartners)
+        .where(
+          and(
+            eq(businessPartners.tenantId, context.tenantId),
+            eq(businessPartners.legacySupplierId, dto.supplierId)
+          )
+        )
+        .limit(1);
+
+      if (payBp) {
+        const payCurr = targetInvoice?.currency || 'SAR';
+        const [pb] = await tx
+          .select()
+          .from(partnerBalances)
+          .where(
+            and(
+              eq(partnerBalances.tenantId, context.tenantId),
+              eq(partnerBalances.legalEntityId, dto.legalEntityId),
+              eq(partnerBalances.partnerId, payBp.id),
+              eq(partnerBalances.currency, payCurr)
+            )
+          )
+          .for('update')
+          .limit(1);
+        if (pb) {
+          await tx
+            .update(partnerBalances)
+            .set({
+              vendorBalance: Math.max(0, parseFloat(pb.vendorBalance) - paymentAmt).toFixed(4),
+              lastTransactionAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(partnerBalances.id, pb.id));
+        }
+
+        if (targetInvoice) {
+          const [linkedApInv] = await tx
+            .select()
+            .from(apInvoices)
+            .where(
+              and(
+                eq(apInvoices.tenantId, context.tenantId),
+                eq(apInvoices.legacySupplierInvoiceId, targetInvoice.id)
+              )
+            )
+            .for('update')
+            .limit(1);
+          if (linkedApInv) {
+            const newApPaid = parseFloat(linkedApInv.paidAmount || '0') + paymentAmt;
+            const newApRem = Math.max(0, parseFloat(linkedApInv.grandTotal) - newApPaid);
+            await tx
+              .update(apInvoices)
+              .set({
+                paidAmount: newApPaid.toFixed(4),
+                remainingAmount: newApRem.toFixed(4),
+                status: newApRem <= 0.0001 ? 'PAID' : 'PARTIALLY_PAID',
+              })
+              .where(eq(apInvoices.id, linkedApInv.id));
+          }
+        }
+      }
+
       // 7. Post Supplier Payment Journal Entry via PostingEngine (Dr Accounts Payable, Cr Cash/Bank)
       const cashOrBankKey =
         dto.paymentMethod === 'CASH'
@@ -1936,7 +2311,8 @@ export class PurchasingService {
           lines: [
             {
               mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
-              partnerRole: 'SUPPLIER',
+              partnerId: payBp?.id ?? null,
+              partnerRole: 'VENDOR',
               subledgerDocumentType: 'SUPPLIER_PAYMENT',
               subledgerDocumentId: payment.id,
               debit: paymentAmt.toFixed(4),
@@ -2066,6 +2442,74 @@ export class PurchasingService {
         }
       }
 
+      // Revert authoritative partner_balances + ap_invoices atomically
+      const [cancelBp] = await tx
+        .select({ id: businessPartners.id })
+        .from(businessPartners)
+        .where(
+          and(
+            eq(businessPartners.tenantId, context.tenantId),
+            eq(businessPartners.legacySupplierId, payment.supplierId)
+          )
+        )
+        .limit(1);
+
+      let cancelCurr = 'SAR';
+      if (payment.invoiceId) {
+        const [linkedApInv] = await tx
+          .select()
+          .from(apInvoices)
+          .where(
+            and(
+              eq(apInvoices.tenantId, context.tenantId),
+              eq(apInvoices.legacySupplierInvoiceId, payment.invoiceId)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (linkedApInv) {
+          cancelCurr = linkedApInv.currency || 'SAR';
+          const newApPaid = Math.max(0, parseFloat(linkedApInv.paidAmount || '0') - paymentAmt);
+          const newApRem = Math.max(0, parseFloat(linkedApInv.grandTotal) - newApPaid);
+          await tx
+            .update(apInvoices)
+            .set({
+              paidAmount: newApPaid.toFixed(4),
+              remainingAmount: newApRem.toFixed(4),
+              status: newApPaid <= 0.0001 ? 'POSTED' : 'PARTIALLY_PAID',
+            })
+            .where(eq(apInvoices.id, linkedApInv.id));
+        }
+      }
+
+      if (cancelBp) {
+        const [cancelPb] = await tx
+          .select()
+          .from(partnerBalances)
+          .where(
+            and(
+              eq(partnerBalances.tenantId, context.tenantId),
+              eq(partnerBalances.legalEntityId, payment.legalEntityId),
+              eq(partnerBalances.partnerId, cancelBp.id),
+              eq(partnerBalances.currency, cancelCurr)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (cancelPb) {
+          await tx
+            .update(partnerBalances)
+            .set({
+              vendorBalance: (parseFloat(cancelPb.vendorBalance) + paymentAmt).toFixed(4),
+              lastTransactionAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(partnerBalances.id, cancelPb.id));
+        }
+      }
+
       // Reversal Journal Entry via PostingEngine
       const cashOrBankKey =
         payment.paymentMethod === 'CASH'
@@ -2086,17 +2530,18 @@ export class PurchasingService {
               mappingKey: cashOrBankKey,
               debit: paymentAmt.toFixed(4),
               credit: '0.0000',
-              currency: 'SAR',
+              currency: cancelCurr,
               description: `Payment Cancellation Reversal ${payment.paymentNumber}`,
             },
             {
               mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
-              partnerRole: 'SUPPLIER',
+              partnerId: cancelBp?.id ?? null,
+              partnerRole: 'VENDOR',
               subledgerDocumentType: 'SUPPLIER_PAYMENT_CANCELLATION',
               subledgerDocumentId: payment.id,
               debit: '0.0000',
               credit: paymentAmt.toFixed(4),
-              currency: 'SAR',
+              currency: cancelCurr,
               description: `AP Liability Restitution for ${payment.paymentNumber}`,
             },
           ],

@@ -23,7 +23,7 @@ import {
   CreateApInvoiceRequest,
   AllocateApPaymentRequest,
 } from '@restaurant-cloud/shared-contracts';
-import { TenantContext, JournalType } from '@restaurant-cloud/domain-kernel';
+import { TenantContext, JournalType, DefaultAccountMappingKey } from '@restaurant-cloud/domain-kernel';
 import { eq, and, sql, desc } from 'drizzle-orm';
 
 @Injectable()
@@ -175,22 +175,13 @@ export class ApSubledgerService {
       const grandTotal = parseFloat(invoice.grandTotal);
       const subtotal = parseFloat(invoice.subtotal);
       const taxAmount = parseFloat(invoice.taxAmount);
-
-      // Resolve Standard Chart of Accounts
-      const apControlAcc = await this.getAccountByCode(tx, context.tenantId, invoice.legalEntityId, '211000');
-      const inputVatAcc = await this.getAccountByCode(tx, context.tenantId, invoice.legalEntityId, '114000');
-      let grniAcc: any = null;
-      let ppvAcc: any = null;
-      let inventoryAcc: any = null;
+      const isCreditNote = invoice.invoiceType === 'CREDIT_NOTE';
 
       let grniAmount = subtotal;
       let ppvAmount = 0;
 
       // 3-Way Matching Check
-      if (invoice.goodsReceiptId) {
-        grniAcc = await this.getAccountByCode(tx, context.tenantId, invoice.legalEntityId, '214000');
-
-        // Check if Price Variance exists
+      if (invoice.goodsReceiptId && !isCreditNote) {
         const [po] = invoice.purchaseOrderId
           ? await tx.select().from(purchaseOrders).where(eq(purchaseOrders.id, invoice.purchaseOrderId)).limit(1)
           : [null];
@@ -199,75 +190,97 @@ export class ApSubledgerService {
         ppvAmount = subtotal - poSubtotal;
 
         if (Math.abs(ppvAmount) > 0.0001) {
-          ppvAcc = await this.getAccountByCode(tx, context.tenantId, invoice.legalEntityId, '514000');
           grniAmount = poSubtotal; // Clear GRNI with the original PO/GRN value
         }
-      } else {
-        // Direct vendor invoice without prior GRN -> Inventory / General Expense
-        inventoryAcc = await this.getAccountByCode(tx, context.tenantId, invoice.legalEntityId, '112000');
       }
 
-      // Build GL Double-Entry Lines
+      // Build GL Double-Entry Lines via authoritative AccountMappingEngine (zero hardcoded COA codes)
       const journalNumber = `JRN-AP-${invoice.internalNumber}`;
       const glLines: any[] = [];
 
-      if (grniAcc) {
-        // Clear Goods Received Not Invoiced (214000)
+      if (isCreditNote) {
+        // Supplier Credit Note: Dr AP Control / Cr Inventory (or GRNI) / Cr VAT Input
         glLines.push({
-          accountId: grniAcc.id,
-          debit: grniAmount.toFixed(4),
+          mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
+          partnerId: invoice.partnerId,
+          partnerRole: 'VENDOR',
+          subledgerDocumentType: 'AP_CREDIT_NOTE',
+          subledgerDocumentId: invoice.id,
+          debit: grandTotal.toFixed(4),
           credit: 0,
-          description: `تصفير بضاعة مستلمة غير مفوترة - فاتورة مورد ${invoice.supplierInvoiceNumber}`,
+          description: `تخفيض ذمم دائنة (موردين) - إشعار دائن مورد ${invoice.supplierInvoiceNumber}`,
         });
-
-        // Price Variance if any
-        if (Math.abs(ppvAmount) > 0.0001 && ppvAcc) {
-          if (ppvAmount > 0) {
-            glLines.push({
-              accountId: ppvAcc.id,
-              debit: ppvAmount.toFixed(4),
-              credit: 0,
-              description: `فروقات أسعار شراء غير مواتية - فاتورة ${invoice.supplierInvoiceNumber}`,
-            });
-          } else {
-            glLines.push({
-              accountId: ppvAcc.id,
-              debit: 0,
-              credit: Math.abs(ppvAmount).toFixed(4),
-              description: `فروقات أسعار شراء مواتية - فاتورة ${invoice.supplierInvoiceNumber}`,
-            });
-          }
+        glLines.push({
+          mappingKey: invoice.goodsReceiptId
+            ? DefaultAccountMappingKey.GRNI
+            : DefaultAccountMappingKey.INVENTORY,
+          debit: 0,
+          credit: subtotal.toFixed(4),
+          description: `مرتجع مشتريات - إشعار دائن مورد ${invoice.supplierInvoiceNumber}`,
+        });
+        if (taxAmount > 0) {
+          glLines.push({
+            mappingKey: DefaultAccountMappingKey.VAT_INPUT,
+            debit: 0,
+            credit: taxAmount.toFixed(4),
+            description: `تخفيض ضريبة مدخلات - إشعار دائن مورد ${invoice.supplierInvoiceNumber}`,
+          });
         }
-      } else if (inventoryAcc) {
+      } else {
+        if (invoice.goodsReceiptId) {
+          glLines.push({
+            mappingKey: DefaultAccountMappingKey.GRNI,
+            debit: grniAmount.toFixed(4),
+            credit: 0,
+            description: `تصفير بضاعة مستلمة غير مفوترة - فاتورة مورد ${invoice.supplierInvoiceNumber}`,
+          });
+
+          if (Math.abs(ppvAmount) > 0.0001) {
+            if (ppvAmount > 0) {
+              glLines.push({
+                mappingKey: DefaultAccountMappingKey.PURCHASE_PRICE_VARIANCE,
+                debit: ppvAmount.toFixed(4),
+                credit: 0,
+                description: `فروقات أسعار شراء غير مواتية - فاتورة ${invoice.supplierInvoiceNumber}`,
+              });
+            } else {
+              glLines.push({
+                mappingKey: DefaultAccountMappingKey.PURCHASE_PRICE_VARIANCE,
+                debit: 0,
+                credit: Math.abs(ppvAmount).toFixed(4),
+                description: `فروقات أسعار شراء مواتية - فاتورة ${invoice.supplierInvoiceNumber}`,
+              });
+            }
+          }
+        } else {
+          glLines.push({
+            mappingKey: DefaultAccountMappingKey.INVENTORY,
+            debit: subtotal.toFixed(4),
+            credit: 0,
+            description: `مشتريات مواد غذائية - فاتورة مورد ${invoice.supplierInvoiceNumber}`,
+          });
+        }
+
+        if (taxAmount > 0) {
+          glLines.push({
+            mappingKey: DefaultAccountMappingKey.VAT_INPUT,
+            debit: taxAmount.toFixed(4),
+            credit: 0,
+            description: `ضريبة مدخلات قابلة للخصم - فاتورة مورد ${invoice.supplierInvoiceNumber}`,
+          });
+        }
+
         glLines.push({
-          accountId: inventoryAcc.id,
-          debit: subtotal.toFixed(4),
-          credit: 0,
-          description: `مشتريات مواد غذائية - فاتورة مورد ${invoice.supplierInvoiceNumber}`,
+          mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
+          partnerId: invoice.partnerId,
+          partnerRole: 'VENDOR',
+          subledgerDocumentType: 'AP_INVOICE',
+          subledgerDocumentId: invoice.id,
+          debit: 0,
+          credit: grandTotal.toFixed(4),
+          description: `ذمم دائنة (موردين) - استحقاق فاتورة ${invoice.supplierInvoiceNumber}`,
         });
       }
-
-      // Input VAT (114000)
-      if (taxAmount > 0) {
-        glLines.push({
-          accountId: inputVatAcc.id,
-          debit: taxAmount.toFixed(4),
-          credit: 0,
-          description: `ضريبة مدخلات قابلة للخصم - فاتورة مورد ${invoice.supplierInvoiceNumber}`,
-        });
-      }
-
-      // AP Control (211000) - Protected Control Account
-      glLines.push({
-        accountId: apControlAcc.id,
-        partnerId: invoice.partnerId,
-        partnerRole: 'VENDOR',
-        subledgerDocumentType: 'AP_INVOICE',
-        subledgerDocumentId: invoice.id,
-        debit: 0,
-        credit: grandTotal.toFixed(4),
-        description: `ذمم دائنة (موردين) - استحقاق فاتورة ${invoice.supplierInvoiceNumber}`,
-      });
 
       const glEntry = await this.postingEngine.postEntry(
         context,
@@ -276,13 +289,17 @@ export class ApSubledgerService {
           branchId: invoice.branchId,
           journalNumber,
           journalType: JournalType.GENERAL,
-          sourceType: 'AP_INVOICE',
+          sourceType: isCreditNote ? 'AP_CREDIT_NOTE' : 'AP_INVOICE',
           sourceId: invoice.id,
-          description: `استحقاق فاتورة مشتريات مورد رقم ${invoice.supplierInvoiceNumber}`,
+          description: isCreditNote
+            ? `إشعار دائن مورد رقم ${invoice.supplierInvoiceNumber}`
+            : `استحقاق فاتورة مشتريات مورد رقم ${invoice.supplierInvoiceNumber}`,
           lines: glLines,
         },
         tx
       );
+
+      const signedDelta = isCreditNote ? -grandTotal : grandTotal;
 
       // Update Invoice
       const [updated] = await tx
@@ -290,13 +307,13 @@ export class ApSubledgerService {
         .set({
           status: 'POSTED',
           journalEntryId: glEntry.id,
-          remainingAmount: invoice.grandTotal,
+          remainingAmount: isCreditNote ? '0.0000' : invoice.grandTotal,
           priceVarianceAmount: ppvAmount.toFixed(4),
         })
         .where(eq(apInvoices.id, invoice.id))
         .returning();
 
-      // Upsert Partner Balances (Vendor side)
+      // Upsert Partner Balances (Vendor side: Credit Note reduces vendorBalance; Invoice increases it)
       const [balance] = await tx
         .select()
         .from(partnerBalances)
@@ -315,7 +332,7 @@ export class ApSubledgerService {
         await tx
           .update(partnerBalances)
           .set({
-            vendorBalance: (curVendorBal + grandTotal).toFixed(4),
+            vendorBalance: (curVendorBal + signedDelta).toFixed(4),
             lastTransactionAt: new Date(),
             updatedAt: new Date(),
           })
@@ -326,7 +343,7 @@ export class ApSubledgerService {
           legalEntityId: invoice.legalEntityId,
           partnerId: invoice.partnerId,
           currency: invoice.currency,
-          vendorBalance: grandTotal.toFixed(4),
+          vendorBalance: signedDelta.toFixed(4),
         });
       }
 
@@ -378,14 +395,6 @@ export class ApSubledgerService {
         throw new BadRequestException(
           `المبلغ المطلوب تخصيصه (${totalToAllocate.toFixed(2)}) يتجاوز الرصيد غير المخصص بالسند (${availableAmount.toFixed(2)})`
         );
-      }
-
-      // Resolve Standard Chart of Accounts
-      const apControlAcc = await this.getAccountByCode(tx, context.tenantId, dto.legalEntityId, '211000');
-      const prepaymentsAcc = await this.getAccountByCode(tx, context.tenantId, dto.legalEntityId, '115000');
-      let earnedDiscountAcc: any = null;
-      if (totalDiscount > 0) {
-        earnedDiscountAcc = await this.getAccountByCode(tx, context.tenantId, dto.legalEntityId, '422000');
       }
 
       const allocationRecords = [];
@@ -461,11 +470,11 @@ export class ApSubledgerService {
         })
         .where(eq(paymentVouchers.id, voucher.id));
 
-      // 4. Post Allocation GL Entry: STRICT ZERO CASH MOVEMENT
+      // 4. Post Allocation GL Entry via authoritative AccountMappingEngine: STRICT ZERO CASH MOVEMENT
       const journalNumber = `JRN-AL-PV-${voucher.voucherNumber}-${Date.now().toString().slice(-4)}`;
       const glLines: any[] = [
         {
-          accountId: apControlAcc.id,
+          mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
           partnerId: partnerIdForJournal,
           partnerRole: 'VENDOR',
           debit: (totalToAllocate + totalDiscount).toFixed(4),
@@ -473,7 +482,7 @@ export class ApSubledgerService {
           description: `إقفال ذمم دائنة (موردين) - تخصيص سند صرف ${voucher.voucherNumber}`,
         },
         {
-          accountId: prepaymentsAcc.id,
+          mappingKey: DefaultAccountMappingKey.VENDOR_PREPAYMENTS,
           partnerId: partnerIdForJournal,
           partnerRole: 'VENDOR',
           debit: 0,
@@ -482,9 +491,9 @@ export class ApSubledgerService {
         },
       ];
 
-      if (totalDiscount > 0 && earnedDiscountAcc) {
+      if (totalDiscount > 0) {
         glLines.push({
-          accountId: earnedDiscountAcc.id,
+          mappingKey: DefaultAccountMappingKey.DISCOUNTS_RECEIVED,
           debit: 0,
           credit: totalDiscount.toFixed(4),
           description: `خصم تعجيل سداد مكتسب - تخصيص سند صرف ${voucher.voucherNumber}`,
@@ -577,6 +586,7 @@ export class ApSubledgerService {
             eq(apPaymentAllocations.id, allocationId)
           )
         )
+        .for('update')
         .limit(1);
 
       if (!alloc) throw new NotFoundException('سجل التخصيص غير موجود');
@@ -625,19 +635,42 @@ export class ApSubledgerService {
           .where(eq(paymentVouchers.id, voucher.id));
       }
 
-      // 3. Mark Allocation Reversed
+      // 3. Mark Allocation Reversed & Restore partner_balances
       await tx
         .update(apPaymentAllocations)
         .set({ status: 'REVERSED' })
         .where(eq(apPaymentAllocations.id, alloc.id));
 
-      // 4. Reverse GL Entry
-      const apControlAcc = await this.getAccountByCode(tx, context.tenantId, alloc.legalEntityId, '211000');
-      const prepaymentsAcc = await this.getAccountByCode(tx, context.tenantId, alloc.legalEntityId, '115000');
+      if (invoice) {
+        const [pb] = await tx
+          .select()
+          .from(partnerBalances)
+          .where(
+            and(
+              eq(partnerBalances.legalEntityId, alloc.legalEntityId),
+              eq(partnerBalances.partnerId, invoice.partnerId),
+              eq(partnerBalances.currency, invoice.currency)
+            )
+          )
+          .for('update')
+          .limit(1);
+        if (pb) {
+          await tx
+            .update(partnerBalances)
+            .set({
+              vendorBalance: (parseFloat(pb.vendorBalance) + totalReversal).toFixed(4),
+              vendorUnallocatedPayments: (parseFloat(pb.vendorUnallocatedPayments) + allocatedAmt).toFixed(4),
+              lastTransactionAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(partnerBalances.id, pb.id));
+        }
+      }
 
+      // 4. Reverse GL Entry via authoritative AccountMappingEngine
       const lines: any[] = [
         {
-          accountId: prepaymentsAcc.id,
+          mappingKey: DefaultAccountMappingKey.VENDOR_PREPAYMENTS,
           partnerId: invoice?.partnerId || null,
           partnerRole: 'VENDOR',
           debit: allocatedAmt.toFixed(4),
@@ -645,7 +678,7 @@ export class ApSubledgerService {
           description: `إعادة الرصيد كدفعة مقدمة غير مخصصة للمورد`,
         },
         {
-          accountId: apControlAcc.id,
+          mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE,
           partnerId: invoice?.partnerId || null,
           partnerRole: 'VENDOR',
           debit: 0,
@@ -655,9 +688,8 @@ export class ApSubledgerService {
       ];
 
       if (discountAmt > 0) {
-        const discountAcc = await this.getAccountByCode(tx, context.tenantId, alloc.legalEntityId, '422000');
         lines.push({
-          accountId: discountAcc.id,
+          mappingKey: DefaultAccountMappingKey.DISCOUNTS_RECEIVED,
           partnerId: invoice?.partnerId || null,
           partnerRole: 'VENDOR',
           debit: discountAmt.toFixed(4),

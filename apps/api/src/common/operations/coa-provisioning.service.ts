@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import {
   chartOfAccounts,
   accountMappings,
@@ -35,6 +35,7 @@ export const STANDARD_COA_TEMPLATE: CoaTemplateNode[] = [
 
   // Level 2 — Account Groups
   { accountCode: '110000', nameAr: 'الأصول المتداولة', nameEn: 'Current Assets', accountType: AccountType.ASSET, normalBalance: NormalBalance.DEBIT, level: 2, parentCode: '100000', isPostable: false },
+  { accountCode: '120000', nameAr: 'الأصول غير المتداولة', nameEn: 'Non-Current Assets', accountType: AccountType.ASSET, normalBalance: NormalBalance.DEBIT, level: 2, parentCode: '100000', isPostable: false },
   { accountCode: '210000', nameAr: 'الالتزامات المتداولة', nameEn: 'Current Liabilities', accountType: AccountType.LIABILITY, normalBalance: NormalBalance.CREDIT, level: 2, parentCode: '200000', isPostable: false },
   { accountCode: '310000', nameAr: 'رأس المال والأرباح المبقاة', nameEn: 'Capital & Retained Earnings', accountType: AccountType.EQUITY, normalBalance: NormalBalance.CREDIT, level: 2, parentCode: '300000', isPostable: false },
   { accountCode: '410000', nameAr: 'إيرادات النشاط والمبيعات', nameEn: 'Operating Revenue', accountType: AccountType.REVENUE, normalBalance: NormalBalance.CREDIT, level: 2, parentCode: '400000', isPostable: false },
@@ -61,10 +62,13 @@ export const STANDARD_COA_TEMPLATE: CoaTemplateNode[] = [
   { accountCode: '211100', nameAr: 'ذمم الموردين الدائنة', nameEn: 'Accounts Payable', accountType: AccountType.LIABILITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '210000', isPostable: true, mappingKey: DefaultAccountMappingKey.ACCOUNTS_PAYABLE },
   { accountCode: '211200', nameAr: 'ضريبة القيمة المضافة - مخرجات', nameEn: 'VAT Output', accountType: AccountType.LIABILITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '210000', isPostable: true, mappingKey: DefaultAccountMappingKey.VAT_OUTPUT },
   { accountCode: '211900', nameAr: 'معلقات تطبيقات التوصيل', nameEn: 'Aggregator Suspense', accountType: AccountType.LIABILITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '210000', isPostable: true, mappingKey: DefaultAccountMappingKey.AGGREGATOR_SUSPENSE },
+  { accountCode: '213000', nameAr: 'دفعات مقدمة من العملاء', nameEn: 'Customer Advances', accountType: AccountType.LIABILITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '210000', isPostable: true },
   { accountCode: '219200', nameAr: 'مستحق لشركات شقيقة', nameEn: 'Due to Affiliate', accountType: AccountType.LIABILITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '210000', isPostable: true, mappingKey: DefaultAccountMappingKey.DUE_TO_AFFILIATE },
 
   // Level 3 — Postable Equity
+  { accountCode: '310100', nameAr: 'رأس المال المدفوع', nameEn: 'Paid-in Capital', accountType: AccountType.EQUITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '310000', isPostable: true },
   { accountCode: '311000', nameAr: 'الأرباح المبقاة', nameEn: 'Retained Earnings', accountType: AccountType.EQUITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '310000', isPostable: true, mappingKey: DefaultAccountMappingKey.RETAINED_EARNINGS },
+  { accountCode: '319000', nameAr: 'حقوق الملكية للأرصدة الافتتاحية', nameEn: 'Opening Balance Equity', accountType: AccountType.EQUITY, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '310000', isPostable: true },
 
   // Level 3 — Postable Revenue
   { accountCode: '411000', nameAr: 'إيرادات المبيعات', nameEn: 'Sales Revenue', accountType: AccountType.REVENUE, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '410000', isPostable: true, mappingKey: DefaultAccountMappingKey.SALES },
@@ -76,7 +80,7 @@ export const STANDARD_COA_TEMPLATE: CoaTemplateNode[] = [
   { accountCode: '419400', nameAr: 'خصومات مكتسبة', nameEn: 'Discounts Received', accountType: AccountType.REVENUE, normalBalance: NormalBalance.CREDIT, level: 3, parentCode: '410000', isPostable: true, mappingKey: DefaultAccountMappingKey.DISCOUNTS_RECEIVED },
 
   // Level 3 — Postable Expenses & COGS
-  { accountCode: '511000', nameAr: 'تكلفة البضاعة المباعة', nameEn: 'Cost of Goods Sold', accountType: AccountType.EXPENSE, normalBalance: NormalBalance.DEBIT, level: 3, parentCode: '510000', isPostable: true, mappingKey: DefaultAccountMappingKey.COGS },
+  { accountCode: '511000', nameAr: 'تكلفة البضاعة المباعة', nameEn: 'Cost of Goods Sold', accountType: AccountType.COGS, normalBalance: NormalBalance.DEBIT, level: 3, parentCode: '510000', isPostable: true, mappingKey: DefaultAccountMappingKey.COGS },
   { accountCode: '512000', nameAr: 'عمولات تطبيقات التوصيل', nameEn: 'Aggregator Commissions', accountType: AccountType.EXPENSE, normalBalance: NormalBalance.DEBIT, level: 3, parentCode: '510000', isPostable: true, mappingKey: DefaultAccountMappingKey.AGGREGATOR_COMMISSION },
   { accountCode: '512100', nameAr: 'رسوم بوابات الدفع', nameEn: 'Payment Gateway Fees', accountType: AccountType.EXPENSE, normalBalance: NormalBalance.DEBIT, level: 3, parentCode: '510000', isPostable: true, mappingKey: DefaultAccountMappingKey.GATEWAY_FEES },
   { accountCode: '519000', nameAr: 'مصروفات عامة وتشغيلية', nameEn: 'General Operating Expenses', accountType: AccountType.EXPENSE, normalBalance: NormalBalance.DEBIT, level: 3, parentCode: '510000', isPostable: true, mappingKey: DefaultAccountMappingKey.GENERAL_EXPENSE },
@@ -108,9 +112,12 @@ export class CoaProvisioningService {
       legalEntityId: string;
       actorId?: string | null;
       currency?: string;
-      simulateFailureAfterAccounts?: boolean;
     }
   ): Promise<CoaProvisionResult> {
+    // Serialize concurrent provisioning strictly per legal entity (never global)
+    const lockScope = `coa-provision:${params.tenantId}:${params.legalEntityId}`;
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockScope}))`);
+
     const currency = params.currency || 'SAR';
     const existingAccounts = await tx
       .select({
@@ -181,10 +188,6 @@ export class CoaProvisioningService {
         }
         accountsExisting++;
       }
-    }
-
-    if (params.simulateFailureAfterAccounts) {
-      throw new Error('SIMULATED_COA_PROVISIONING_FAILURE');
     }
 
     const existingMappings = await tx

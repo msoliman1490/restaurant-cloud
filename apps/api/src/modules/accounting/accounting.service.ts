@@ -24,6 +24,13 @@ import {
   vaultTransactions,
   bankReconciliations,
   businessPartners,
+  partnerBalances,
+  arInvoices,
+  arReceiptAllocations,
+  apInvoices,
+  apPaymentAllocations,
+  supplierBalances,
+  supplierPayments,
   branches,
   legalEntities,
   salesOrders,
@@ -70,7 +77,7 @@ import {
   VoucherStatus,
   DefaultAccountMappingKey,
 } from '@restaurant-cloud/domain-kernel';
-import { eq, and, or, ilike, sql, desc, asc, inArray, gte, lte, lt } from 'drizzle-orm';
+import { eq, and, or, ilike, sql, desc, asc, inArray, gte, lte, lt, ne } from 'drizzle-orm';
 
 import { OperationsFrameworkService } from '../../common/operations/operations-framework.service';
 import { DocumentNumberingService } from '../../common/operations/document-numbering.service';
@@ -184,10 +191,15 @@ export class AccountingService {
         LIABILITY: '200000',
         EQUITY: '300000',
         REVENUE: '400000',
+        OTHER_INCOME: '420000',
+        COGS: '510000',
         EXPENSE: '500000',
+        OTHER_EXPENSE: '590000',
       };
       const rootBase = rootBaseMap[type] || '100000';
-      const normalBal = (type === 'ASSET' || type === 'EXPENSE') ? 'DEBIT' : 'CREDIT';
+      const normalBal = ['ASSET', 'EXPENSE', 'COGS', 'OTHER_EXPENSE'].includes(type)
+        ? 'DEBIT'
+        : 'CREDIT';
 
       return {
         nextCode: rootBase,
@@ -196,6 +208,44 @@ export class AccountingService {
         normalBalance: normalBal,
       };
     });
+  }
+
+  /**
+   * Server-side guard: prevents deactivating, converting to non-postable, or converting
+   * into a parent/group any account currently referenced by active Account Mappings
+   * within the same tenant and legal entity.
+   */
+  private async assertNoActiveAccountMappingsInTx(
+    tx: any,
+    tenantId: string,
+    legalEntityId: string,
+    accountId: string,
+    accountCode: string,
+    accountName: string,
+    actionDescription: string
+  ) {
+    const activeMappings = await tx
+      .select({
+        id: accountMappings.id,
+        mappingKey: accountMappings.mappingKey,
+        branchId: accountMappings.branchId,
+      })
+      .from(accountMappings)
+      .where(
+        and(
+          eq(accountMappings.tenantId, tenantId),
+          eq(accountMappings.legalEntityId, legalEntityId),
+          eq(accountMappings.accountId, accountId),
+          eq(accountMappings.isActive, true)
+        )
+      );
+
+    if (activeMappings.length > 0) {
+      const keys = Array.from(new Set(activeMappings.map((m: any) => m.mappingKey))).join(', ');
+      throw new BadRequestException(
+        `لا يمكن ${actionDescription} للحساب (${accountCode} - ${accountName}) لأنه مرتبط حالياً بروابط محاسبية نشطة (${keys}). يجب إعادة تعيين أو تعطيل الروابط المحاسبية النشطة أولاً.`
+      );
+    }
   }
 
   async createAccount(context: TenantContext, dto: CreateChartOfAccount) {
@@ -252,8 +302,19 @@ export class AccountingService {
           );
         }
 
-        // Rule: A parent account with children must strictly be a summary account (isPostable = false)
+        // Rule: A parent account with children must strictly be a summary account (isPostable = false).
+        // Guard: Cannot convert an actively mapped postable account into a non-postable parent/group account.
         if (parent.isPostable) {
+          await this.assertNoActiveAccountMappingsInTx(
+            tx,
+            context.tenantId,
+            dto.legalEntityId,
+            parent.id,
+            parent.accountCode,
+            parent.nameAr || parent.name,
+            'تحويله إلى حساب رئيسي/تجميعي'
+          );
+
           await tx
             .update(chartOfAccounts)
             .set({ isPostable: false, updatedAt: new Date() })
@@ -338,10 +399,32 @@ export class AccountingService {
             eq(chartOfAccounts.id, accountId)
           )
         )
+        .for('update')
         .limit(1);
 
       if (!existing) {
         throw new NotFoundException(`الحساب '${accountId}' غير موجود`);
+      }
+
+      // Guard: Cannot deactivate or mark non-postable an account referenced by active Account Mappings
+      const isDeactivating = dto.status !== undefined && dto.status !== 'ACTIVE';
+      const isMakingNonPostable = dto.isPostable === false;
+      if (isDeactivating || isMakingNonPostable) {
+        const actionDesc =
+          isDeactivating && isMakingNonPostable
+            ? 'تعطيل أو تحويل إلى غير قابل للترحيل'
+            : isDeactivating
+              ? 'تعطيل الحساب'
+              : 'تحويل الحساب إلى غير قابل للترحيل';
+        await this.assertNoActiveAccountMappingsInTx(
+          tx,
+          context.tenantId,
+          existing.legalEntityId,
+          existing.id,
+          existing.accountCode,
+          existing.nameAr || existing.name,
+          actionDesc
+        );
       }
 
       if (dto.isPostable === true && !existing.isPostable) {
@@ -389,6 +472,39 @@ export class AccountingService {
           const parentAcc = allAccounts.find((a) => a.id === curr);
           curr = parentAcc ? parentAcc.parentId : null;
         }
+
+        // Guard: If reparenting under a postable leaf account, verify it has no active mappings before converting it to a parent group
+        const [newParent] = await tx
+          .select()
+          .from(chartOfAccounts)
+          .where(
+            and(
+              eq(chartOfAccounts.tenantId, context.tenantId),
+              eq(chartOfAccounts.legalEntityId, existing.legalEntityId),
+              eq(chartOfAccounts.id, dto.parentId)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (!newParent) {
+          throw new NotFoundException(`الحساب الرئيسي المحدد '${dto.parentId}' غير موجود في هذه الشركة`);
+        }
+        if (newParent.isPostable) {
+          await this.assertNoActiveAccountMappingsInTx(
+            tx,
+            context.tenantId,
+            existing.legalEntityId,
+            newParent.id,
+            newParent.accountCode,
+            newParent.nameAr || newParent.name,
+            'تحويله إلى حساب رئيسي/تجميعي'
+          );
+          await tx
+            .update(chartOfAccounts)
+            .set({ isPostable: false, updatedAt: new Date() })
+            .where(eq(chartOfAccounts.id, newParent.id));
+        }
       }
 
       const [updated] = await tx
@@ -425,6 +541,28 @@ export class AccountingService {
 
   async deleteAccount(context: TenantContext, accountId: string) {
     return await this.dbService.withTenantContext(context, async (tx) => {
+      // 0. Lock account row, enforce system-account protection & active mapping guard
+      const [existing] = await tx
+        .select()
+        .from(chartOfAccounts)
+        .where(and(eq(chartOfAccounts.tenantId, context.tenantId), eq(chartOfAccounts.id, accountId)))
+        .for('update')
+        .limit(1);
+
+      if (!existing) throw new NotFoundException('الحساب غير موجود');
+      if (existing.isSystem) {
+        throw new BadRequestException('لا يمكن حذف حساب نظامي أساسي من دليل الحسابات');
+      }
+      await this.assertNoActiveAccountMappingsInTx(
+        tx,
+        context.tenantId,
+        existing.legalEntityId,
+        existing.id,
+        existing.accountCode,
+        existing.name,
+        'حذف الحساب',
+      );
+
       // 1. Check if account has child accounts
       const [child] = await tx
         .select({ id: chartOfAccounts.id })
@@ -795,7 +933,7 @@ export class AccountingService {
     }
 
     return await this.dbService.withTenantContext(context, async (tx) => {
-      // 1. Validate Account
+      // 1. Validate & Row-Lock Account (prevents concurrent deactivation / non-postable race)
       const [acc] = await tx
         .select({
           id: chartOfAccounts.id,
@@ -815,6 +953,7 @@ export class AccountingService {
             eq(chartOfAccounts.id, dto.accountId)
           )
         )
+        .for('update')
         .limit(1);
 
       if (!acc) throw new NotFoundException('الحساب المحاسبي المحدد غير موجود في هذه الشركة القانونية');
@@ -2145,7 +2284,13 @@ export class AccountingService {
    * Income Statement (قائمة الدخل: إيرادات - تكلفة - مصروفات = صافي الربح)
    */
   async getIncomeStatement(context: TenantContext, query: FinancialReportQuery) {
-    const tb = await this.getTrialBalance(context, query.legalEntityId);
+    const tb = await this.getTrialBalance(context, query.legalEntityId, {
+      startDate: query.startDate,
+      endDate: query.endDate,
+      branchId: query.branchId,
+      costCenterId: query.costCenterId,
+      excludeClosing: true,
+    });
 
     let totalRevenue = 0;
     let totalCogs = 0;
@@ -2158,9 +2303,9 @@ export class AccountingService {
     const expenseAccounts: any[] = [];
 
     for (const acc of tb.accounts) {
-      const net = parseFloat(acc.netBalance);
+      const net = parseFloat(acc.netBalance); // debit - credit
       if (acc.accountType === AccountType.REVENUE) {
-        const rev = Math.abs(net);
+        const rev = -net; // Credit-normal: contra-revenue (debit > credit) reduces revenue
         totalRevenue += rev;
         revenueAccounts.push({ ...acc, amount: rev.toFixed(4) });
       } else if (acc.accountType === AccountType.COGS) {
@@ -2170,7 +2315,7 @@ export class AccountingService {
         totalExpense += net;
         expenseAccounts.push({ ...acc, amount: net.toFixed(4) });
       } else if (acc.accountType === AccountType.OTHER_INCOME) {
-        totalOtherIncome += Math.abs(net);
+        totalOtherIncome += -net; // Credit-normal signed balance
       } else if (acc.accountType === AccountType.OTHER_EXPENSE) {
         totalOtherExpense += net;
       }
@@ -2182,6 +2327,10 @@ export class AccountingService {
 
     return {
       legalEntityId: query.legalEntityId,
+      startDate: query.startDate ?? null,
+      endDate: query.endDate ?? null,
+      branchId: query.branchId ?? null,
+      costCenterId: query.costCenterId ?? null,
       totalRevenue: totalRevenue.toFixed(4),
       totalCogs: totalCogs.toFixed(4),
       grossProfit: grossProfit.toFixed(4),
@@ -2200,44 +2349,63 @@ export class AccountingService {
    * Balance Sheet (الميزانية العمومية: الأصول = الالتزامات + حقوق الملكية)
    */
   async getBalanceSheet(context: TenantContext, query: FinancialReportQuery) {
-    const tb = await this.getTrialBalance(context, query.legalEntityId);
+    const asOfDate = query.asOfDate ?? query.endDate;
+    // Cumulative trial balance as of asOfDate (including closing entries so prior years sit in Retained Earnings)
+    const tb = await this.getTrialBalance(context, query.legalEntityId, {
+      endDate: asOfDate,
+      branchId: query.branchId,
+      costCenterId: query.costCenterId,
+      excludeClosing: false,
+    });
 
     let totalAssets = 0;
     let totalLiabilities = 0;
     let totalEquity = 0;
+    let unclosedNetProfit = 0;
 
     const assetAccounts: any[] = [];
     const liabilityAccounts: any[] = [];
     const equityAccounts: any[] = [];
 
     for (const acc of tb.accounts) {
-      const net = parseFloat(acc.netBalance);
+      const net = parseFloat(acc.netBalance); // debit - credit
       if (acc.accountType === AccountType.ASSET) {
         totalAssets += net;
         assetAccounts.push({ ...acc, amount: net.toFixed(4) });
       } else if (acc.accountType === AccountType.LIABILITY) {
-        const liab = Math.abs(net);
+        const liab = -net; // Credit-normal signed balance (contra-liability reduces liabilities)
         totalLiabilities += liab;
         liabilityAccounts.push({ ...acc, amount: liab.toFixed(4) });
       } else if (acc.accountType === AccountType.EQUITY) {
-        const eqVal = Math.abs(net);
+        const eqVal = -net; // Credit-normal signed balance (accumulated deficit reduces equity)
         totalEquity += eqVal;
         equityAccounts.push({ ...acc, amount: eqVal.toFixed(4) });
+      } else if (
+        acc.accountType === AccountType.REVENUE ||
+        acc.accountType === AccountType.OTHER_INCOME
+      ) {
+        unclosedNetProfit += -net;
+      } else if (
+        acc.accountType === AccountType.COGS ||
+        acc.accountType === AccountType.EXPENSE ||
+        acc.accountType === AccountType.OTHER_EXPENSE
+      ) {
+        unclosedNetProfit -= net;
       }
     }
 
-    // Add current period net profit into equity
-    const pnl = await this.getIncomeStatement(context, query);
-    const periodNetProfit = parseFloat(pnl.netProfit);
-    const adjustedEquity = totalEquity + periodNetProfit;
+    const adjustedEquity = totalEquity + unclosedNetProfit;
     const isBalanced = Math.abs(totalAssets - (totalLiabilities + adjustedEquity)) < 0.0001;
 
     return {
       legalEntityId: query.legalEntityId,
+      asOfDate: asOfDate ?? null,
+      branchId: query.branchId ?? null,
+      costCenterId: query.costCenterId ?? null,
       totalAssets: totalAssets.toFixed(4),
       totalLiabilities: totalLiabilities.toFixed(4),
       baseEquity: totalEquity.toFixed(4),
-      currentPeriodProfit: periodNetProfit.toFixed(4),
+      currentPeriodProfit: unclosedNetProfit.toFixed(4),
       totalEquity: adjustedEquity.toFixed(4),
       totalLiabilitiesAndEquity: (totalLiabilities + adjustedEquity).toFixed(4),
       isBalanced,
@@ -2248,93 +2416,122 @@ export class AccountingService {
   }
 
   /**
-   * ZATCA Official 15% VAT Return Report
+   * ZATCA Official 15% VAT Return Report (Posted GL Authoritative, Date & Scope Filtered)
    */
   async getZatcaVatReturn(context: TenantContext, query: VatReturnReportQuery) {
+    this.opsFramework.verifyScope(context, context.userScopes, {
+      legalEntityId: query.legalEntityId,
+      branchId: query.branchId ?? undefined,
+    });
+
+    const startDt = new Date(query.startDate);
+    const endDt = new Date(query.endDate);
+    if (Number.isNaN(startDt.getTime()) || Number.isNaN(endDt.getTime())) {
+      throw new BadRequestException('تاريخ البداية أو النهاية غير صالح في إقرار ضريبة القيمة المضافة');
+    }
+
     return await this.dbService.withTenantContext(context, async (tx) => {
-      // 1. Output VAT from Sales Orders
-      const salesResult = await tx
-        .select({
-          totalSales: sql<string>`COALESCE(SUM(CAST(subtotal AS NUMERIC)), 0)::text`,
-          totalOutputVat: sql<string>`COALESCE(SUM(CAST(vat_amount AS NUMERIC)), 0)::text`,
-        })
-        .from(expenses) // Just fallback shape, let's query journal lines for accurate accounting
-        .limit(1);
-
-      // Query Journal Lines linked to VAT Output and VAT Input
-      const vatOutputMapping = await tx
+      // Collect all active mapped accounts for VAT_OUTPUT and VAT_INPUT (company + branch overrides)
+      const vatOutMappings = await tx
         .select({ accountId: accountMappings.accountId })
         .from(accountMappings)
         .where(
           and(
             eq(accountMappings.tenantId, context.tenantId),
             eq(accountMappings.legalEntityId, query.legalEntityId),
-            eq(accountMappings.mappingKey, DefaultAccountMappingKey.VAT_OUTPUT)
+            eq(accountMappings.mappingKey, DefaultAccountMappingKey.VAT_OUTPUT),
+            eq(accountMappings.isActive, true)
           )
-        )
-        .limit(1);
-
-      const vatInputMapping = await tx
+        );
+      const vatInMappings = await tx
         .select({ accountId: accountMappings.accountId })
         .from(accountMappings)
         .where(
           and(
             eq(accountMappings.tenantId, context.tenantId),
             eq(accountMappings.legalEntityId, query.legalEntityId),
-            eq(accountMappings.mappingKey, DefaultAccountMappingKey.VAT_INPUT)
+            eq(accountMappings.mappingKey, DefaultAccountMappingKey.VAT_INPUT),
+            eq(accountMappings.isActive, true)
           )
-        )
-        .limit(1);
+        );
+
+      const outAccountIds = new Set(vatOutMappings.map((m) => m.accountId));
+      const inAccountIds = new Set(vatInMappings.map((m) => m.accountId));
+
+      // Standard fallback codes if no explicit active mapping exists
+      if (outAccountIds.size === 0) {
+        const [stdOut] = await tx
+          .select({ id: chartOfAccounts.id })
+          .from(chartOfAccounts)
+          .where(
+            and(
+              eq(chartOfAccounts.tenantId, context.tenantId),
+              eq(chartOfAccounts.legalEntityId, query.legalEntityId),
+              eq(chartOfAccounts.accountCode, '211200')
+            )
+          )
+          .limit(1);
+        if (stdOut) outAccountIds.add(stdOut.id);
+      }
+      if (inAccountIds.size === 0) {
+        const [stdIn] = await tx
+          .select({ id: chartOfAccounts.id })
+          .from(chartOfAccounts)
+          .where(
+            and(
+              eq(chartOfAccounts.tenantId, context.tenantId),
+              eq(chartOfAccounts.legalEntityId, query.legalEntityId),
+              eq(chartOfAccounts.accountCode, '114200')
+            )
+          )
+          .limit(1);
+        if (stdIn) inAccountIds.add(stdIn.id);
+      }
+
+      const baseEntryConds = [
+        eq(journalEntries.tenantId, context.tenantId),
+        eq(journalEntries.legalEntityId, query.legalEntityId),
+        inArray(journalEntries.status, [JournalStatus.POSTED, JournalStatus.REVERSED]),
+        ne(journalEntries.journalType, JournalType.CLOSING),
+        gte(journalEntries.entryDate, startDt),
+        lte(journalEntries.entryDate, endDt),
+      ];
+      if (query.branchId) {
+        baseEntryConds.push(eq(journalLines.branchId, query.branchId));
+      }
 
       let outputVat = 0;
       let inputVat = 0;
 
-      const outMap = vatOutputMapping[0];
-      if (outMap) {
+      if (outAccountIds.size > 0) {
         const [outRes] = await tx
           .select({
-            creditSum: sql<string>`COALESCE(SUM(CAST(${journalLines.credit} AS NUMERIC)), 0)::text`,
+            netCredit: sql<string>`COALESCE(SUM(CAST(${journalLines.credit} AS NUMERIC) - CAST(${journalLines.debit} AS NUMERIC)), 0)::text`,
           })
           .from(journalLines)
-          .where(eq(journalLines.accountId, outMap.accountId));
-        outputVat = parseFloat(outRes?.creditSum || '0');
+          .innerJoin(journalEntries, eq(journalLines.journalEntryId, journalEntries.id))
+          .where(and(...baseEntryConds, inArray(journalLines.accountId, Array.from(outAccountIds))));
+        outputVat = parseFloat(outRes?.netCredit || '0');
       }
 
-      const inMap = vatInputMapping[0];
-      if (inMap) {
+      if (inAccountIds.size > 0) {
         const [inRes] = await tx
           .select({
-            debitSum: sql<string>`COALESCE(SUM(CAST(${journalLines.debit} AS NUMERIC)), 0)::text`,
+            netDebit: sql<string>`COALESCE(SUM(CAST(${journalLines.debit} AS NUMERIC) - CAST(${journalLines.credit} AS NUMERIC)), 0)::text`,
           })
           .from(journalLines)
-          .where(eq(journalLines.accountId, inMap.accountId));
-        inputVat = parseFloat(inRes?.debitSum || '0');
+          .innerJoin(journalEntries, eq(journalLines.journalEntryId, journalEntries.id))
+          .where(and(...baseEntryConds, inArray(journalLines.accountId, Array.from(inAccountIds))));
+        inputVat = parseFloat(inRes?.netDebit || '0');
       }
 
-      // If no explicit mapping or journal entries yet, derive from expenses table
-      const [expTotals] = await tx
-        .select({
-          subtotalSum: sql<string>`COALESCE(SUM(CAST(subtotal AS NUMERIC)), 0)::text`,
-          vatSum: sql<string>`COALESCE(SUM(CAST(vat_amount AS NUMERIC)), 0)::text`,
-        })
-        .from(expenses)
-        .where(
-          and(
-            eq(expenses.tenantId, context.tenantId),
-            eq(expenses.legalEntityId, query.legalEntityId)
-          )
-        );
-
-      if (inputVat === 0 && expTotals) {
-        inputVat = parseFloat(expTotals.vatSum || '0');
-      }
-
-      const taxableSales = outputVat > 0 ? outputVat / 0.15 : 0;
-      const taxablePurchases = inputVat > 0 ? inputVat / 0.15 : parseFloat(expTotals?.subtotalSum || '0');
+      const taxableSales = outputVat !== 0 ? outputVat / 0.15 : 0;
+      const taxablePurchases = inputVat !== 0 ? inputVat / 0.15 : 0;
       const netVatPayable = outputVat - inputVat;
 
       return {
         legalEntityId: query.legalEntityId,
+        branchId: query.branchId ?? null,
         startDate: query.startDate,
         endDate: query.endDate,
         box1_standardSales: taxableSales.toFixed(4),
@@ -2351,22 +2548,551 @@ export class AccountingService {
 
   /**
    * AR & AP Aging Analysis (أعمار الديون والذمم المدينة والدائنة)
+   * Authoritative as-of-date aging computed from posted ar_invoices / ap_invoices
+   * and posted allocations, with full customer/supplier & invoice drill-down
+   * plus live reconciliation against partner_balances and GL control accounts.
    */
   async getAgingReport(context: TenantContext, query: AgingReportQuery) {
+    this.opsFramework.verifyScope(context, context.userScopes, {
+      legalEntityId: query.legalEntityId,
+      branchId: query.branchId ?? undefined,
+    });
+
+    const isCustomer = query.entityType === 'CUSTOMER';
+    const rawAsOf = query.asOfDate ? new Date(query.asOfDate) : new Date();
+    if (Number.isNaN(rawAsOf.getTime())) {
+      throw new BadRequestException('تاريخ التقييم (asOfDate) غير صالح');
+    }
+    const asOfDateStr = rawAsOf.toISOString().slice(0, 10);
+    const asOfUtcMs = Date.UTC(
+      parseInt(asOfDateStr.slice(0, 4), 10),
+      parseInt(asOfDateStr.slice(5, 7), 10) - 1,
+      parseInt(asOfDateStr.slice(8, 10), 10)
+    );
+    const asOfEndOfDay = new Date(`${asOfDateStr}T23:59:59.999Z`);
+
     return await this.dbService.withTenantContext(context, async (tx) => {
-      // In Restaurant Cloud, we analyze aging from Vouchers and Invoices
+      // 1. Fetch posted/partially-paid/paid invoices issued on or before asOfDateStr
+      //    (PAID is included so historical asOfDate queries reconstruct balances open on that date)
+      const eligibleStatuses = ['POSTED', 'PARTIALLY_PAID', 'PAID'];
+      const todayStr = new Date().toISOString().slice(0, 10);
+      let rawInvoices: Array<{
+        id: string;
+        invoiceNumber: string;
+        supplierInvoiceNumber?: string | null;
+        invoiceType: string;
+        status: string;
+        branchId: string | null;
+        partnerId: string;
+        partnerNumber: string;
+        partnerNameAr: string;
+        partnerNameEn: string | null;
+        issueDate: string;
+        dueDate: string;
+        currency: string;
+        grandTotal: string;
+        paidAmount: string;
+        legacySupplierInvoiceId?: string | null;
+      }> = [];
+
+      const settledByInvoice = new Map<string, number>();
+
+      if (isCustomer) {
+        const invConds: any[] = [
+          eq(arInvoices.tenantId, context.tenantId),
+          eq(arInvoices.legalEntityId, query.legalEntityId),
+          inArray(arInvoices.status, eligibleStatuses),
+          lte(arInvoices.issueDate, asOfDateStr),
+        ];
+        if (query.branchId) invConds.push(eq(arInvoices.branchId, query.branchId));
+        if (query.partnerId) invConds.push(eq(arInvoices.partnerId, query.partnerId));
+        if (query.currency) invConds.push(eq(arInvoices.currency, query.currency));
+
+        rawInvoices = await tx
+          .select({
+            id: arInvoices.id,
+            invoiceNumber: arInvoices.invoiceNumber,
+            invoiceType: arInvoices.invoiceType,
+            status: arInvoices.status,
+            branchId: arInvoices.branchId,
+            partnerId: arInvoices.partnerId,
+            partnerNumber: businessPartners.partnerNumber,
+            partnerNameAr: businessPartners.legalNameAr,
+            partnerNameEn: businessPartners.legalNameEn,
+            issueDate: arInvoices.issueDate,
+            dueDate: arInvoices.dueDate,
+            currency: arInvoices.currency,
+            grandTotal: arInvoices.grandTotal,
+            paidAmount: arInvoices.paidAmount,
+          })
+          .from(arInvoices)
+          .innerJoin(businessPartners, eq(arInvoices.partnerId, businessPartners.id))
+          .where(and(...invConds))
+          .orderBy(asc(arInvoices.dueDate), asc(arInvoices.invoiceNumber));
+
+        if (rawInvoices.length > 0) {
+          const allocRows = await tx
+            .select({
+              invoiceId: arReceiptAllocations.invoiceId,
+              settled: sql<string>`COALESCE(SUM(CAST(${arReceiptAllocations.allocatedAmount} AS NUMERIC) + CAST(${arReceiptAllocations.discountAmount} AS NUMERIC)), 0)::text`,
+            })
+            .from(arReceiptAllocations)
+            .where(
+              and(
+                eq(arReceiptAllocations.tenantId, context.tenantId),
+                eq(arReceiptAllocations.legalEntityId, query.legalEntityId),
+                eq(arReceiptAllocations.status, 'POSTED'),
+                lte(arReceiptAllocations.allocationDate, asOfDateStr),
+                inArray(
+                  arReceiptAllocations.invoiceId,
+                  rawInvoices.map((i) => i.id)
+                )
+              )
+            )
+            .groupBy(arReceiptAllocations.invoiceId);
+
+          for (const a of allocRows) {
+            settledByInvoice.set(a.invoiceId, parseFloat(a.settled || '0'));
+          }
+        }
+      } else {
+        const invConds: any[] = [
+          eq(apInvoices.tenantId, context.tenantId),
+          eq(apInvoices.legalEntityId, query.legalEntityId),
+          inArray(apInvoices.status, eligibleStatuses),
+          lte(apInvoices.invoiceDate, asOfDateStr),
+        ];
+        if (query.branchId) invConds.push(eq(apInvoices.branchId, query.branchId));
+        if (query.partnerId) invConds.push(eq(apInvoices.partnerId, query.partnerId));
+        if (query.currency) invConds.push(eq(apInvoices.currency, query.currency));
+
+        rawInvoices = await tx
+          .select({
+            id: apInvoices.id,
+            invoiceNumber: apInvoices.internalNumber,
+            supplierInvoiceNumber: apInvoices.supplierInvoiceNumber,
+            invoiceType: apInvoices.invoiceType,
+            status: apInvoices.status,
+            branchId: apInvoices.branchId,
+            partnerId: apInvoices.partnerId,
+            partnerNumber: businessPartners.partnerNumber,
+            partnerNameAr: businessPartners.legalNameAr,
+            partnerNameEn: businessPartners.legalNameEn,
+            issueDate: apInvoices.invoiceDate,
+            dueDate: apInvoices.dueDate,
+            currency: apInvoices.currency,
+            grandTotal: apInvoices.grandTotal,
+            paidAmount: apInvoices.paidAmount,
+            legacySupplierInvoiceId: apInvoices.legacySupplierInvoiceId,
+          })
+          .from(apInvoices)
+          .innerJoin(businessPartners, eq(apInvoices.partnerId, businessPartners.id))
+          .where(and(...invConds))
+          .orderBy(asc(apInvoices.dueDate), asc(apInvoices.internalNumber));
+
+        if (rawInvoices.length > 0) {
+          const allocRows = await tx
+            .select({
+              invoiceId: apPaymentAllocations.invoiceId,
+              settled: sql<string>`COALESCE(SUM(CAST(${apPaymentAllocations.allocatedAmount} AS NUMERIC) + CAST(${apPaymentAllocations.discountAmount} AS NUMERIC)), 0)::text`,
+            })
+            .from(apPaymentAllocations)
+            .where(
+              and(
+                eq(apPaymentAllocations.tenantId, context.tenantId),
+                eq(apPaymentAllocations.legalEntityId, query.legalEntityId),
+                eq(apPaymentAllocations.status, 'POSTED'),
+                lte(apPaymentAllocations.allocationDate, asOfDateStr),
+                inArray(
+                  apPaymentAllocations.invoiceId,
+                  rawInvoices.map((i) => i.id)
+                )
+              )
+            )
+            .groupBy(apPaymentAllocations.invoiceId);
+
+          for (const a of allocRows) {
+            settledByInvoice.set(a.invoiceId, parseFloat(a.settled || '0'));
+          }
+
+          // Also include direct /purchasing/payments dated <= asOfEndOfDay (not cancelled) for linked legacy invoices
+          const legacyInvToApId = new Map<string, string>();
+          for (const inv of rawInvoices) {
+            if (inv.legacySupplierInvoiceId) {
+              legacyInvToApId.set(inv.legacySupplierInvoiceId, inv.id);
+            }
+          }
+          if (legacyInvToApId.size > 0) {
+            const directPayRows = await tx
+              .select({
+                legacyInvoiceId: supplierPayments.invoiceId,
+                paid: sql<string>`COALESCE(SUM(CAST(${supplierPayments.amount} AS NUMERIC)), 0)::text`,
+              })
+              .from(supplierPayments)
+              .where(
+                and(
+                  eq(supplierPayments.tenantId, context.tenantId),
+                  eq(supplierPayments.legalEntityId, query.legalEntityId),
+                  lte(supplierPayments.paymentDate, asOfEndOfDay),
+                  sql`(${supplierPayments.notes} IS NULL OR ${supplierPayments.notes} NOT LIKE '%[CANCELLED%')`,
+                  inArray(supplierPayments.invoiceId, Array.from(legacyInvToApId.keys()))
+                )
+              )
+              .groupBy(supplierPayments.invoiceId);
+
+            for (const dp of directPayRows) {
+              if (!dp.legacyInvoiceId) continue;
+              const apId = legacyInvToApId.get(dp.legacyInvoiceId);
+              if (apId) {
+                const prev = settledByInvoice.get(apId) ?? 0;
+                settledByInvoice.set(apId, prev + parseFloat(dp.paid || '0'));
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Bucket invoices & build partner rollups
+      const totals = {
+        notDue: 0,
+        days1_30: 0,
+        days31_60: 0,
+        days61_90: 0,
+        days90Plus: 0,
+      };
+      let creditNotesTotal = 0;
+      let totalInvoicesCount = 0;
+
+      type EntityRollup = {
+        partnerId: string;
+        partnerNumber: string;
+        partnerNameAr: string;
+        partnerNameEn: string | null;
+        currency: string;
+        notDue: number;
+        days1_30: number;
+        days31_60: number;
+        days61_90: number;
+        days90Plus: number;
+        invoices: Array<{
+          invoiceId: string;
+          invoiceNumber: string;
+          supplierInvoiceNumber?: string | null;
+          invoiceType: string;
+          branchId: string | null;
+          issueDate: string;
+          dueDate: string;
+          daysPastDue: number;
+          bucket: 'notDue' | 'days1_30' | 'days31_60' | 'days61_90' | 'days90Plus';
+          currency: string;
+          grandTotal: string;
+          settledAsOf: string;
+          outstandingAsOf: string;
+          status: string;
+        }>;
+      };
+
+      const entityMap = new Map<string, EntityRollup>();
+
+      for (const inv of rawInvoices) {
+        const grandTotal = parseFloat(inv.grandTotal || '0');
+        const isCreditNote = inv.invoiceType === 'CREDIT_NOTE';
+        const allocSettled = settledByInvoice.get(inv.id) ?? 0;
+        const directPaid = asOfDateStr >= todayStr ? parseFloat(inv.paidAmount || '0') : 0;
+        const settledAsOf = isCreditNote ? 0 : Math.min(grandTotal, Math.max(allocSettled, directPaid));
+        const outstandingAsOf = isCreditNote ? -grandTotal : grandTotal - settledAsOf;
+
+        if (!isCreditNote && outstandingAsOf <= 0.0001) {
+          continue; // Fully settled as of asOfDate
+        }
+        if (isCreditNote && Math.abs(outstandingAsOf) <= 0.0001) {
+          continue;
+        }
+
+        const dueStr = String(inv.dueDate).slice(0, 10);
+        const dueUtcMs = Date.UTC(
+          parseInt(dueStr.slice(0, 4), 10),
+          parseInt(dueStr.slice(5, 7), 10) - 1,
+          parseInt(dueStr.slice(8, 10), 10)
+        );
+        const daysPastDue = isCreditNote ? 0 : Math.floor((asOfUtcMs - dueUtcMs) / 86_400_000);
+
+        let bucket: 'notDue' | 'days1_30' | 'days31_60' | 'days61_90' | 'days90Plus' = 'notDue';
+        if (daysPastDue > 90) bucket = 'days90Plus';
+        else if (daysPastDue > 60) bucket = 'days61_90';
+        else if (daysPastDue > 30) bucket = 'days31_60';
+        else if (daysPastDue > 0) bucket = 'days1_30';
+
+        // Compute effective as-of status for filtering
+        const effectiveStatus = isCreditNote
+          ? 'POSTED'
+          : settledAsOf > 0.0001
+          ? 'PARTIALLY_PAID'
+          : 'POSTED';
+
+        if (query.status === 'OVERDUE' && daysPastDue <= 0) continue;
+        if (query.status === 'POSTED' && effectiveStatus !== 'POSTED') continue;
+        if (query.status === 'PARTIALLY_PAID' && effectiveStatus !== 'PARTIALLY_PAID') continue;
+
+        if (isCreditNote) creditNotesTotal += grandTotal;
+        totals[bucket] += outstandingAsOf;
+        totalInvoicesCount++;
+
+        const mapKey = `${inv.partnerId}:${inv.currency}`;
+        let ent = entityMap.get(mapKey);
+        if (!ent) {
+          ent = {
+            partnerId: inv.partnerId,
+            partnerNumber: inv.partnerNumber,
+            partnerNameAr: inv.partnerNameAr,
+            partnerNameEn: inv.partnerNameEn,
+            currency: inv.currency,
+            notDue: 0,
+            days1_30: 0,
+            days31_60: 0,
+            days61_90: 0,
+            days90Plus: 0,
+            invoices: [],
+          };
+          entityMap.set(mapKey, ent);
+        }
+        ent[bucket] += outstandingAsOf;
+        ent.invoices.push({
+          invoiceId: inv.id,
+          invoiceNumber: inv.invoiceNumber,
+          ...(inv.supplierInvoiceNumber !== undefined ? { supplierInvoiceNumber: inv.supplierInvoiceNumber } : {}),
+          invoiceType: inv.invoiceType,
+          branchId: inv.branchId,
+          issueDate: String(inv.issueDate).slice(0, 10),
+          dueDate: dueStr,
+          daysPastDue,
+          bucket,
+          currency: inv.currency,
+          grandTotal: grandTotal.toFixed(4),
+          settledAsOf: settledAsOf.toFixed(4),
+          outstandingAsOf: outstandingAsOf.toFixed(4),
+          status: effectiveStatus,
+        });
+      }
+
+      // 3. Fetch partner_balances for unallocated advances & subledger reconciliation
+      const balConds: any[] = [
+        eq(partnerBalances.tenantId, context.tenantId),
+        eq(partnerBalances.legalEntityId, query.legalEntityId),
+      ];
+      if (query.partnerId) balConds.push(eq(partnerBalances.partnerId, query.partnerId));
+      if (query.currency) balConds.push(eq(partnerBalances.currency, query.currency));
+
+      const pbRows = await tx
+        .select()
+        .from(partnerBalances)
+        .where(and(...balConds));
+
+      const pbMap = new Map<string, { balance: number; unallocated: number }>();
+      let subledgerTotal = 0;
+      for (const pb of pbRows) {
+        const bal = parseFloat(isCustomer ? pb.customerBalance : pb.vendorBalance);
+        const unalloc = parseFloat(isCustomer ? pb.customerUnallocatedReceipts : pb.vendorUnallocatedPayments);
+        subledgerTotal += bal;
+        pbMap.set(`${pb.partnerId}:${pb.currency}`, { balance: bal, unallocated: unalloc });
+      }
+
+      let legacySupplierBalanceTotal = 0;
+      if (!isCustomer) {
+        const [legacyRow] = await tx
+          .select({
+            total: sql<string>`COALESCE(SUM(CAST(${supplierBalances.currentBalance} AS NUMERIC)), 0)::text`,
+          })
+          .from(supplierBalances)
+          .where(
+            and(
+              eq(supplierBalances.tenantId, context.tenantId),
+              eq(supplierBalances.legalEntityId, query.legalEntityId)
+            )
+          );
+        legacySupplierBalanceTotal = parseFloat(legacyRow?.total || '0');
+      }
+
+      // 4. Resolve authoritative GL control account via AccountMappingEngine (zero hardcoded codes)
+      const mappingKey = isCustomer
+        ? DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE
+        : DefaultAccountMappingKey.ACCOUNTS_PAYABLE;
+      const fallbackCode = isCustomer ? '113100' : '211100';
+
+      let controlAccount: { id: string; accountCode: string; name: string } | null = null;
+      if (query.branchId) {
+        const [brMap] = await tx
+          .select({
+            id: chartOfAccounts.id,
+            accountCode: chartOfAccounts.accountCode,
+            name: chartOfAccounts.name,
+          })
+          .from(accountMappings)
+          .innerJoin(chartOfAccounts, eq(accountMappings.accountId, chartOfAccounts.id))
+          .where(
+            and(
+              eq(accountMappings.tenantId, context.tenantId),
+              eq(accountMappings.legalEntityId, query.legalEntityId),
+              eq(accountMappings.branchId, query.branchId),
+              eq(accountMappings.mappingKey, mappingKey),
+              eq(accountMappings.isActive, true)
+            )
+          )
+          .limit(1);
+        if (brMap) controlAccount = brMap;
+      }
+      if (!controlAccount) {
+        const [coMap] = await tx
+          .select({
+            id: chartOfAccounts.id,
+            accountCode: chartOfAccounts.accountCode,
+            name: chartOfAccounts.name,
+          })
+          .from(accountMappings)
+          .innerJoin(chartOfAccounts, eq(accountMappings.accountId, chartOfAccounts.id))
+          .where(
+            and(
+              eq(accountMappings.tenantId, context.tenantId),
+              eq(accountMappings.legalEntityId, query.legalEntityId),
+              sql`${accountMappings.branchId} IS NULL`,
+              eq(accountMappings.mappingKey, mappingKey),
+              eq(accountMappings.isActive, true)
+            )
+          )
+          .limit(1);
+        if (coMap) controlAccount = coMap;
+      }
+      if (!controlAccount) {
+        const [stdAcc] = await tx
+          .select({
+            id: chartOfAccounts.id,
+            accountCode: chartOfAccounts.accountCode,
+            name: chartOfAccounts.name,
+          })
+          .from(chartOfAccounts)
+          .where(
+            and(
+              eq(chartOfAccounts.tenantId, context.tenantId),
+              eq(chartOfAccounts.legalEntityId, query.legalEntityId),
+              eq(chartOfAccounts.accountCode, fallbackCode)
+            )
+          )
+          .limit(1);
+        if (stdAcc) controlAccount = stdAcc;
+      }
+
+      let glBalance = 0;
+      if (controlAccount) {
+        const glConds: any[] = [
+          eq(journalEntries.tenantId, context.tenantId),
+          eq(journalEntries.legalEntityId, query.legalEntityId),
+          inArray(journalEntries.status, [JournalStatus.POSTED, JournalStatus.REVERSED]),
+          lte(journalEntries.entryDate, asOfEndOfDay),
+          eq(journalLines.accountId, controlAccount.id),
+        ];
+        if (query.branchId) glConds.push(eq(journalLines.branchId, query.branchId));
+        if (query.partnerId) glConds.push(eq(journalLines.partnerId, query.partnerId));
+
+        const [glRow] = await tx
+          .select({
+            debitSum: sql<string>`COALESCE(SUM(CAST(${journalLines.debit} AS NUMERIC)), 0)::text`,
+            creditSum: sql<string>`COALESCE(SUM(CAST(${journalLines.credit} AS NUMERIC)), 0)::text`,
+          })
+          .from(journalLines)
+          .innerJoin(journalEntries, eq(journalLines.journalEntryId, journalEntries.id))
+          .where(and(...glConds));
+
+        const deb = parseFloat(glRow?.debitSum || '0');
+        const cred = parseFloat(glRow?.creditSum || '0');
+        glBalance = isCustomer ? deb - cred : cred - deb;
+      }
+
+      // 5. Assemble response
+      const totalOutstanding =
+        totals.notDue + totals.days1_30 + totals.days31_60 + totals.days61_90 + totals.days90Plus;
+      const totalOverdue = totals.days1_30 + totals.days31_60 + totals.days61_90 + totals.days90Plus;
+
+      const entities = Array.from(entityMap.values()).map((ent) => {
+        const entTotal = ent.notDue + ent.days1_30 + ent.days31_60 + ent.days61_90 + ent.days90Plus;
+        const entOverdue = ent.days1_30 + ent.days31_60 + ent.days61_90 + ent.days90Plus;
+        const pb = pbMap.get(`${ent.partnerId}:${ent.currency}`);
+        const unallocatedAdvances = pb?.unallocated ?? 0;
+
+        return {
+          partnerId: ent.partnerId,
+          partnerNumber: ent.partnerNumber,
+          partnerNameAr: ent.partnerNameAr,
+          partnerNameEn: ent.partnerNameEn,
+          currency: ent.currency,
+          invoiceCount: ent.invoices.length,
+          buckets: {
+            notDue: ent.notDue.toFixed(4),
+            current: ent.notDue.toFixed(4),
+            days1_30: ent.days1_30.toFixed(4),
+            days31_60: ent.days31_60.toFixed(4),
+            days61_90: ent.days61_90.toFixed(4),
+            days90Plus: ent.days90Plus.toFixed(4),
+            total: entTotal.toFixed(4),
+          },
+          overdueTotal: entOverdue.toFixed(4),
+          unallocatedAdvances: unallocatedAdvances.toFixed(4),
+          netBalance: (entTotal - unallocatedAdvances).toFixed(4),
+          invoices: ent.invoices,
+        };
+      });
+
+      const agingVsSubledgerVariance = totalOutstanding - subledgerTotal;
+      const agingVsGlVariance = totalOutstanding - glBalance;
+      const subledgerVsGlVariance = subledgerTotal - glBalance;
+
       return {
         legalEntityId: query.legalEntityId,
         entityType: query.entityType,
-        asOfDate: query.asOfDate || new Date().toISOString(),
-        buckets: {
-          current: '0.0000',
-          days1_30: '0.0000',
-          days31_60: '0.0000',
-          days61_90: '0.0000',
-          days90Plus: '0.0000',
+        asOfDate: asOfDateStr,
+        branchId: query.branchId ?? null,
+        partnerId: query.partnerId ?? null,
+        currency: query.currency ?? null,
+        status: query.status ?? 'ALL_OPEN',
+        summary: {
+          totalOutstanding: totalOutstanding.toFixed(4),
+          notDue: totals.notDue.toFixed(4),
+          totalOverdue: totalOverdue.toFixed(4),
+          overduePercentage:
+            totalOutstanding > 0.0001
+              ? Number(((totalOverdue / totalOutstanding) * 100).toFixed(2))
+              : 0,
+          creditNotesTotal: creditNotesTotal.toFixed(4),
+          totalEntities: entities.length,
+          totalInvoices: totalInvoicesCount,
         },
-        entities: [],
+        buckets: {
+          notDue: totals.notDue.toFixed(4),
+          current: totals.notDue.toFixed(4),
+          days1_30: totals.days1_30.toFixed(4),
+          days31_60: totals.days31_60.toFixed(4),
+          days61_90: totals.days61_90.toFixed(4),
+          days90Plus: totals.days90Plus.toFixed(4),
+          total: totalOutstanding.toFixed(4),
+        },
+        entities,
+        reconciliation: {
+          agingTotal: totalOutstanding.toFixed(4),
+          subledgerTotal: subledgerTotal.toFixed(4),
+          glControlAccount: controlAccount
+            ? {
+                mappingKey,
+                accountId: controlAccount.id,
+                accountCode: controlAccount.accountCode,
+                accountName: controlAccount.name,
+                balance: glBalance.toFixed(4),
+              }
+            : null,
+          agingVsSubledgerVariance: agingVsSubledgerVariance.toFixed(4),
+          agingVsGlVariance: agingVsGlVariance.toFixed(4),
+          subledgerVsGlVariance: subledgerVsGlVariance.toFixed(4),
+          isReconciled: Math.abs(agingVsGlVariance) <= 0.005,
+          ...(!isCustomer ? { legacySupplierBalanceTotal: legacySupplierBalanceTotal.toFixed(4) } : {}),
+        },
       };
     });
   }
@@ -2427,6 +3153,11 @@ export class AccountingService {
 
     if (!entryMeta) throw new NotFoundException(`القيد '${dto.journalEntryId}' غير موجود`);
 
+    this.opsFramework.verifyScope(context, context.userScopes, {
+      legalEntityId: entryMeta.legalEntityId,
+      branchId: entryMeta.branchId ?? undefined,
+    });
+
     return await this.documentNumbering.withAllocatedNumber(
       context,
       {
@@ -2446,12 +3177,33 @@ export class AccountingService {
                 eq(journalEntries.id, dto.journalEntryId)
               )
             )
+            .for('update')
             .limit(1);
 
           if (!entry) throw new NotFoundException(`القيد '${dto.journalEntryId}' غير موجود`);
 
-          if (entry.status === JournalStatus.REVERSED) {
-            throw new BadRequestException('تم عكس هذا القيد مسبقاً ولا يمكن عكسه مرة أخرى');
+          if (entry.status !== JournalStatus.POSTED) {
+            throw new BadRequestException(
+              `لا يمكن عكس قيد بحالة (${entry.status})؛ يمكن عكس القيود المرحلة (POSTED) فقط`
+            );
+          }
+
+          // Duplicate reversal protection (immutable original + reversal_of_id link)
+          const [existingReversal] = await tx
+            .select({ id: journalEntries.id, journalNumber: journalEntries.journalNumber })
+            .from(journalEntries)
+            .where(
+              and(
+                eq(journalEntries.tenantId, context.tenantId),
+                eq(journalEntries.reversalOfId, entry.id)
+              )
+            )
+            .limit(1);
+
+          if (existingReversal) {
+            throw new ConflictException(
+              `تم عكس هذا القيد مسبقاً بالقيد العكسي رقم (${existingReversal.journalNumber}) ولا يمكن عكسه مرة أخرى`
+            );
           }
 
           const originalLines = await tx
@@ -2459,13 +3211,8 @@ export class AccountingService {
             .from(journalLines)
             .where(eq(journalLines.journalEntryId, entry.id));
 
-          // Mark original entry as REVERSED
-          await tx
-            .update(journalEntries)
-            .set({ status: JournalStatus.REVERSED })
-            .where(eq(journalEntries.id, entry.id));
-
-          // Post inverted entry
+          // Original POSTED entry remains strictly immutable (never mutated to REVERSED).
+          // Post inverted REVERSAL entry referencing reversalOfId = entry.id atomically.
           const reversalLines = originalLines.map((l) => ({
             accountId: l.accountId,
             branchId: l.branchId,
@@ -2489,6 +3236,7 @@ export class AccountingService {
           journalType: JournalType.REVERSAL,
           sourceType: 'journal_reversal',
           sourceId: entry.id,
+          reversalOfId: entry.id,
           description: `قيد عكسي للقيد #${entry.journalNumber} - السبب: ${dto.reversalReason}`,
           lines: reversalLines,
         },
@@ -2757,7 +3505,7 @@ export class AccountingService {
   }
 
   /**
-   * Update Draft Journal Entry
+   * Update Draft Journal Entry (Strictly DRAFT only — status transitions to POSTED are forbidden here)
    */
   async updateDraftJournalEntry(context: TenantContext, entryId: string, dto: UpdateDraftJournalEntryRequest) {
     return await this.dbService.withTenantContext(context, async (tx) => {
@@ -2770,9 +3518,16 @@ export class AccountingService {
             eq(journalEntries.id, entryId)
           )
         )
+        .for('update')
         .limit(1);
 
       if (!existing) throw new NotFoundException('القيد غير موجود');
+
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: existing.legalEntityId,
+        branchId: existing.branchId ?? undefined,
+      });
+
       if (existing.status !== JournalStatus.DRAFT) {
         throw new BadRequestException('لا يمكن تعديل قيد تم ترحيله أو إلغاؤه؛ القيود المرحلة غير قابلة للتعديل');
       }
@@ -2784,8 +3539,16 @@ export class AccountingService {
         totalDebit = 0;
         totalCredit = 0;
         for (const l of dto.lines) {
-          totalDebit += parseFloat(l.debit || '0');
-          totalCredit += parseFloat(l.credit || '0');
+          const d = parseFloat(l.debit || '0');
+          const c = parseFloat(l.credit || '0');
+          if (!Number.isFinite(d) || !Number.isFinite(c) || d < 0 || c < 0) {
+            throw new BadRequestException('القيم المدينة والدائنة يجب أن تكون أرقاماً صالحة وغير سالبة');
+          }
+          if (d > 0 && c > 0) {
+            throw new BadRequestException('لا يمكن أن يحتوي السطر الواحد على قيمة مدينة ودائنة معاً');
+          }
+          totalDebit += d;
+          totalCredit += c;
         }
 
         await tx.delete(journalLines).where(eq(journalLines.journalEntryId, entryId));
@@ -2796,19 +3559,24 @@ export class AccountingService {
                 id: chartOfAccounts.id,
                 accountCode: chartOfAccounts.accountCode,
                 name: chartOfAccounts.name,
+                status: chartOfAccounts.status,
                 isPostable: chartOfAccounts.isPostable,
               })
               .from(chartOfAccounts)
               .where(
                 and(
                   eq(chartOfAccounts.tenantId, context.tenantId),
+                  eq(chartOfAccounts.legalEntityId, existing.legalEntityId),
                   eq(chartOfAccounts.id, line.accountId)
                 )
               )
               .limit(1);
 
-            if (acc && !acc.isPostable) {
-              throw new BadRequestException(`لا يمكن إضافة حساب رئيسي/تجميعي في أسطر القيد: (${acc.accountCode} - ${acc.name})`);
+            if (!acc) {
+              throw new BadRequestException(`الحساب المحدد غير موجود أو لا يتبع نفس الشركة القانونية (${line.accountId})`);
+            }
+            if (acc.status !== 'ACTIVE' || !acc.isPostable) {
+              throw new BadRequestException(`لا يمكن إضافة حساب غير نشط أو تجميعي في أسطر القيد: (${acc.accountCode} - ${acc.name})`);
             }
           }
 
@@ -2827,6 +3595,7 @@ export class AccountingService {
         }
       }
 
+      // Status is intentionally omitted: DRAFT -> POSTED MUST go through postDraftJournalEntry -> PostingEngineService
       const [updated] = await tx
         .update(journalEntries)
         .set({
@@ -2835,12 +3604,22 @@ export class AccountingService {
           description: dto.description ?? existing.description,
           notes: dto.notes ?? existing.notes,
           entryDate: dto.entryDate ? new Date(dto.entryDate) : existing.entryDate,
-          status: dto.status ?? existing.status,
           debitTotal: totalDebit.toFixed(4),
           creditTotal: totalCredit.toFixed(4),
+          version: (existing.version ?? 1) + 1,
         })
-        .where(eq(journalEntries.id, entryId))
+        .where(
+          and(
+            eq(journalEntries.id, entryId),
+            eq(journalEntries.tenantId, context.tenantId),
+            eq(journalEntries.status, JournalStatus.DRAFT)
+          )
+        )
         .returning();
+
+      if (!updated) {
+        throw new ConflictException('تعذر تحديث المسودة لأن حالتها تغيرت بشكل متزامن');
+      }
 
       return updated;
     });
@@ -2860,46 +3639,102 @@ export class AccountingService {
             eq(journalEntries.id, entryId)
           )
         )
+        .for('update')
         .limit(1);
 
       if (!existing) throw new NotFoundException('القيد غير موجود');
+
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: existing.legalEntityId,
+        branchId: existing.branchId ?? undefined,
+      });
+
       if (existing.status !== JournalStatus.DRAFT) {
         throw new BadRequestException('ممنوع حذف القيود المرحلة؛ المحاسبة السليمة تتطلب عكس القيد وليس حذفه');
       }
 
       await tx.delete(journalLines).where(eq(journalLines.journalEntryId, entryId));
-      await tx.delete(journalEntries).where(eq(journalEntries.id, entryId));
+      const deleted = await tx
+        .delete(journalEntries)
+        .where(
+          and(
+            eq(journalEntries.id, entryId),
+            eq(journalEntries.tenantId, context.tenantId),
+            eq(journalEntries.status, JournalStatus.DRAFT)
+          )
+        )
+        .returning({ id: journalEntries.id });
+
+      if (deleted.length === 0) {
+        throw new ConflictException('تعذر حذف المسودة لأن حالتها تغيرت بشكل متزامن');
+      }
 
       return { success: true, message: 'تم حذف مسودة القيد بنجاح' };
     });
   }
 
   /**
-   * Post a Draft Journal Entry to General Ledger
+   * Post a Draft Journal Entry to General Ledger (Single Atomic Transaction + Row Lock)
    */
   async postDraftJournalEntry(context: TenantContext, entryId: string) {
     return await this.dbService.withTenantContext(context, async (tx) => {
-      const entryWithLines = await this.getJournalEntryById(context, entryId);
-      if (entryWithLines.status !== JournalStatus.DRAFT) {
+      const [draft] = await tx
+        .select()
+        .from(journalEntries)
+        .where(
+          and(
+            eq(journalEntries.tenantId, context.tenantId),
+            eq(journalEntries.id, entryId)
+          )
+        )
+        .for('update')
+        .limit(1);
+
+      if (!draft) throw new NotFoundException('القيد غير موجود');
+
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: draft.legalEntityId,
+        branchId: draft.branchId ?? undefined,
+      });
+
+      if (draft.status !== JournalStatus.DRAFT) {
         throw new BadRequestException('القيد مرحل مسبقاً أو غير قابل للترحيل');
       }
 
+      const draftLines = await tx
+        .select()
+        .from(journalLines)
+        .where(eq(journalLines.journalEntryId, entryId));
+
       await tx.delete(journalLines).where(eq(journalLines.journalEntryId, entryId));
-      await tx.delete(journalEntries).where(eq(journalEntries.id, entryId));
+      const deleted = await tx
+        .delete(journalEntries)
+        .where(
+          and(
+            eq(journalEntries.id, entryId),
+            eq(journalEntries.tenantId, context.tenantId),
+            eq(journalEntries.status, JournalStatus.DRAFT)
+          )
+        )
+        .returning({ id: journalEntries.id });
+
+      if (deleted.length === 0) {
+        throw new ConflictException('تعذر ترحيل المسودة لأن حالتها تغيرت بشكل متزامن');
+      }
 
       return await this.postingEngine.postEntry(
         context,
         {
-          legalEntityId: entryWithLines.legalEntityId,
-          branchId: entryWithLines.branchId,
-          journalNumber: entryWithLines.journalNumber,
-          journalType: entryWithLines.journalType as any,
+          legalEntityId: draft.legalEntityId,
+          branchId: draft.branchId,
+          journalNumber: draft.journalNumber,
+          journalType: draft.journalType as any,
           sourceType: 'MANUAL',
-          sourceId: entryWithLines.sourceId,
-          description: entryWithLines.description || undefined,
-          notes: entryWithLines.notes || undefined,
-          entryDate: entryWithLines.entryDate ? new Date(entryWithLines.entryDate) : undefined,
-          lines: entryWithLines.lines.map((l: any) => ({
+          sourceId: draft.sourceId,
+          description: draft.description || undefined,
+          notes: draft.notes || undefined,
+          entryDate: draft.entryDate ? new Date(draft.entryDate) : undefined,
+          lines: draftLines.map((l) => ({
             accountId: l.accountId,
             branchId: l.branchId,
             costCenterId: l.costCenterId,
@@ -2908,7 +3743,7 @@ export class AccountingService {
             debit: l.debit,
             credit: l.credit,
             currency: l.currency,
-            description: l.description,
+            description: l.description ?? undefined,
           })),
         },
         tx
@@ -2935,20 +3770,41 @@ export class AccountingService {
       let sourceBalance: number;
 
       if (dto.sourceType === 'VAULT') {
-        const [vault] = await tx.select().from(cashVaults).where(eq(cashVaults.id, dto.sourceId)).limit(1);
+        const [vault] = await tx
+          .select()
+          .from(cashVaults)
+          .where(
+            and(
+              eq(cashVaults.tenantId, context.tenantId),
+              eq(cashVaults.legalEntityId, dto.legalEntityId),
+              eq(cashVaults.id, dto.sourceId)
+            )
+          )
+          .limit(1);
         if (!vault) throw new NotFoundException('الخزينة المصدر غير موجودة');
-        if (context.userScopes && vault.branchId) {
-          this.opsFramework.verifyScope(context, context.userScopes, {
-            legalEntityId: dto.legalEntityId,
-            branchId: vault.branchId,
-          });
-        }
+        this.opsFramework.verifyScope(context, context.userScopes, {
+          legalEntityId: vault.legalEntityId,
+          branchId: vault.branchId ?? undefined,
+        });
         sourceAccountId = vault.accountId;
         sourceName = vault.nameAr;
         sourceBalance = parseFloat(vault.balance);
       } else {
-        const [bank] = await tx.select().from(bankAccounts).where(eq(bankAccounts.id, dto.sourceId)).limit(1);
+        const [bank] = await tx
+          .select()
+          .from(bankAccounts)
+          .where(
+            and(
+              eq(bankAccounts.tenantId, context.tenantId),
+              eq(bankAccounts.legalEntityId, dto.legalEntityId),
+              eq(bankAccounts.id, dto.sourceId)
+            )
+          )
+          .limit(1);
         if (!bank) throw new NotFoundException('الحساب البنكي المصدر غير موجود');
+        this.opsFramework.verifyScope(context, context.userScopes, {
+          legalEntityId: bank.legalEntityId,
+        });
         sourceAccountId = bank.accountId;
         sourceName = bank.bankName;
         sourceBalance = parseFloat(bank.balance);
@@ -2960,20 +3816,41 @@ export class AccountingService {
       let destBalance: number;
 
       if (dto.destinationType === 'VAULT') {
-        const [vault] = await tx.select().from(cashVaults).where(eq(cashVaults.id, dto.destinationId)).limit(1);
+        const [vault] = await tx
+          .select()
+          .from(cashVaults)
+          .where(
+            and(
+              eq(cashVaults.tenantId, context.tenantId),
+              eq(cashVaults.legalEntityId, dto.legalEntityId),
+              eq(cashVaults.id, dto.destinationId)
+            )
+          )
+          .limit(1);
         if (!vault) throw new NotFoundException('الخزينة الوجهة غير موجودة');
-        if (context.userScopes && vault.branchId) {
-          this.opsFramework.verifyScope(context, context.userScopes, {
-            legalEntityId: dto.legalEntityId,
-            branchId: vault.branchId,
-          });
-        }
+        this.opsFramework.verifyScope(context, context.userScopes, {
+          legalEntityId: vault.legalEntityId,
+          branchId: vault.branchId ?? undefined,
+        });
         destAccountId = vault.accountId;
         destName = vault.nameAr;
         destBalance = parseFloat(vault.balance);
       } else {
-        const [bank] = await tx.select().from(bankAccounts).where(eq(bankAccounts.id, dto.destinationId)).limit(1);
+        const [bank] = await tx
+          .select()
+          .from(bankAccounts)
+          .where(
+            and(
+              eq(bankAccounts.tenantId, context.tenantId),
+              eq(bankAccounts.legalEntityId, dto.legalEntityId),
+              eq(bankAccounts.id, dto.destinationId)
+            )
+          )
+          .limit(1);
         if (!bank) throw new NotFoundException('الحساب البنكي الوجهة غير موجود');
+        this.opsFramework.verifyScope(context, context.userScopes, {
+          legalEntityId: bank.legalEntityId,
+        });
         destAccountId = bank.accountId;
         destName = bank.bankName;
         destBalance = parseFloat(bank.balance);
@@ -3048,16 +3925,43 @@ export class AccountingService {
 
   async getGeneralLedger(
     context: TenantContext,
-    params: { legalEntityId: string; accountId?: string; limit?: number; offset?: number }
+    params: {
+      legalEntityId: string;
+      accountId?: string;
+      startDate?: string;
+      endDate?: string;
+      branchId?: string;
+      costCenterId?: string;
+      limit?: number;
+      offset?: number;
+    }
   ) {
+    this.opsFramework.verifyScope(context, context.userScopes, {
+      legalEntityId: params.legalEntityId,
+      branchId: params.branchId ?? undefined,
+    });
+
     return await this.dbService.withTenantContext(context, async (tx) => {
       const conditions = [
         eq(journalEntries.tenantId, context.tenantId),
         eq(journalEntries.legalEntityId, params.legalEntityId),
+        inArray(journalEntries.status, [JournalStatus.POSTED, JournalStatus.REVERSED]),
       ];
 
       if (params.accountId) {
         conditions.push(eq(journalLines.accountId, params.accountId));
+      }
+      if (params.branchId) {
+        conditions.push(eq(journalLines.branchId, params.branchId));
+      }
+      if (params.costCenterId) {
+        conditions.push(eq(journalLines.costCenterId, params.costCenterId));
+      }
+      if (params.startDate) {
+        conditions.push(gte(journalEntries.entryDate, new Date(params.startDate)));
+      }
+      if (params.endDate) {
+        conditions.push(lte(journalEntries.entryDate, new Date(params.endDate)));
       }
 
       const limit = params.limit ?? 100;
@@ -3068,6 +3972,7 @@ export class AccountingService {
           journalId: journalEntries.id,
           journalNumber: journalEntries.journalNumber,
           journalType: journalEntries.journalType,
+          entryDate: journalEntries.entryDate,
           postedAt: journalEntries.postedAt,
           lineId: journalLines.id,
           accountId: journalLines.accountId,
@@ -3089,8 +3994,49 @@ export class AccountingService {
     });
   }
 
-  async getTrialBalance(context: TenantContext, legalEntityId: string) {
+  async getTrialBalance(
+    context: TenantContext,
+    legalEntityId: string,
+    filters?: {
+      startDate?: string;
+      endDate?: string;
+      asOfDate?: string;
+      branchId?: string;
+      costCenterId?: string;
+      excludeClosing?: boolean;
+    }
+  ) {
+    this.opsFramework.verifyScope(context, context.userScopes, {
+      legalEntityId,
+      branchId: filters?.branchId ?? undefined,
+    });
+
     return await this.dbService.withTenantContext(context, async (tx) => {
+      const lineJoinConds: any[] = [eq(chartOfAccounts.id, journalLines.accountId)];
+      if (filters?.branchId) {
+        lineJoinConds.push(eq(journalLines.branchId, filters.branchId));
+      }
+      if (filters?.costCenterId) {
+        lineJoinConds.push(eq(journalLines.costCenterId, filters.costCenterId));
+      }
+
+      const entryJoinConds: any[] = [
+        eq(journalLines.journalEntryId, journalEntries.id),
+        eq(journalEntries.tenantId, context.tenantId),
+        eq(journalEntries.legalEntityId, legalEntityId),
+        inArray(journalEntries.status, [JournalStatus.POSTED, JournalStatus.REVERSED]),
+      ];
+      if (filters?.excludeClosing) {
+        entryJoinConds.push(ne(journalEntries.journalType, JournalType.CLOSING));
+      }
+      if (filters?.startDate) {
+        entryJoinConds.push(gte(journalEntries.entryDate, new Date(filters.startDate)));
+      }
+      const effectiveEnd = filters?.asOfDate ?? filters?.endDate;
+      if (effectiveEnd) {
+        entryJoinConds.push(lte(journalEntries.entryDate, new Date(effectiveEnd)));
+      }
+
       const rows = await tx
         .select({
           accountId: chartOfAccounts.id,
@@ -3107,14 +4053,8 @@ export class AccountingService {
           totalCredit: sql<string>`COALESCE(SUM(CASE WHEN ${journalEntries.id} IS NOT NULL THEN CAST(${journalLines.credit} AS NUMERIC) ELSE 0 END), 0)::text`,
         })
         .from(chartOfAccounts)
-        .leftJoin(journalLines, eq(chartOfAccounts.id, journalLines.accountId))
-        .leftJoin(
-          journalEntries,
-          and(
-            eq(journalLines.journalEntryId, journalEntries.id),
-            eq(journalEntries.status, JournalStatus.POSTED)
-          )
-        )
+        .leftJoin(journalLines, and(...lineJoinConds))
+        .leftJoin(journalEntries, and(...entryJoinConds))
         .where(
           and(
             eq(chartOfAccounts.tenantId, context.tenantId),

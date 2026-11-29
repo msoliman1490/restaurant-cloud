@@ -42,6 +42,7 @@ export type NavTab =
   | 'period-closing'
   | 'zatca-v2'
   | 'entities'
+  | 'company-readiness'
   | 'users'
   | 'hr'
   | 'delivery'
@@ -120,14 +121,14 @@ export const NAVIGATION_GROUPS: NavGroupConfig[] = [
         labelAr: 'قائمة المنتجات والتسعير',
         labelEn: 'Catalog & Pricing',
         icon: UtensilsCrossed,
-        requiredPermissions: ['catalog.read', 'catalog.manage'],
+        requiredPermissions: ['item.view', 'item.create', 'category.view', 'uom.view'],
       },
       {
         id: 'production',
         labelAr: 'الوصفات والتصنيع BOM',
         labelEn: 'Recipes & Production (BOM)',
         icon: ChefHat,
-        requiredPermissions: ['production.read', 'production.manage'],
+        requiredPermissions: ['production.read', 'production.recipe.view', 'production.batch.create'],
       },
       {
         id: 'customers',
@@ -149,21 +150,21 @@ export const NAVIGATION_GROUPS: NavGroupConfig[] = [
         labelAr: 'أرصدة المخزون والتكلفة',
         labelEn: 'Inventory & Costing',
         icon: Boxes,
-        requiredPermissions: ['inventory.read', 'inventory.manage'],
+        requiredPermissions: ['inventory.read', 'inventory.balance.view', 'inventory.movement.view'],
       },
       {
         id: 'transfers',
         labelAr: 'التحويلات والمناقلات',
         labelEn: 'Inter-Branch Transfers',
         icon: ArrowLeftRight,
-        requiredPermissions: ['inventory.read', 'inventory.manage'],
+        requiredPermissions: ['inventory.transfer.view', 'inventory.transfer.create', 'inventory.read'],
       },
       {
         id: 'purchasing',
         labelAr: 'المشتريات وسلاسل الإمداد',
         labelEn: 'Purchasing & Invoices',
         icon: ShoppingCart,
-        requiredPermissions: ['purchasing.read', 'purchasing.manage'],
+        requiredPermissions: ['purchasing.read', 'purchasing.po.create', 'purchasing.request.create'],
       },
       {
         id: 'suppliers',
@@ -185,28 +186,43 @@ export const NAVIGATION_GROUPS: NavGroupConfig[] = [
         labelAr: 'الشركات والفروع',
         labelEn: 'Companies & Branches',
         icon: Building2,
-        requiredPermissions: ['tenant.read', 'tenant.manage'],
+        requiredPermissions: ['legal_entity.read', 'branch.read', 'tenant.read'],
+      },
+      {
+        id: 'company-readiness',
+        labelAr: 'جاهزية الشركات والمعالجة',
+        labelEn: 'Company Readiness',
+        icon: ShieldCheck,
+        requiredPermissions: ['company.readiness.view'],
       },
       {
         id: 'users',
         labelAr: 'المستخدمون',
         labelEn: 'Users',
         icon: Users,
-        requiredPermissions: ['iam.read', 'iam.manage'],
+        requiredPermissions: ['user.read', 'user.create', 'user.update'],
       },
       {
         id: 'hr',
         labelAr: 'الموظفون والموارد البشرية',
         labelEn: 'Employees & HR',
         icon: UserCheck,
-        requiredPermissions: ['hr.view', 'hr.manage'],
+        requiredPermissions: [
+          'hr.employee.read',
+          'hr.employee.manage',
+          'hr.attendance.read',
+          'hr.leave.manage',
+          'hr.document.view',
+          'hr.advance.view',
+          'hr.custody.view',
+        ],
       },
       {
         id: 'roles',
         labelAr: 'الأدوار والصلاحيات',
         labelEn: 'Roles & Permissions',
         icon: ShieldCheck,
-        requiredPermissions: ['iam.read', 'iam.manage'],
+        requiredPermissions: ['role.read', 'role.create', 'role.update'],
       },
     ],
   },
@@ -221,21 +237,27 @@ export const NAVIGATION_GROUPS: NavGroupConfig[] = [
         labelAr: 'المحاسبة ودفتر الأستاذ',
         labelEn: 'Accounting & General Ledger',
         icon: BookOpen,
-        requiredPermissions: ['accounting.read', 'accounting.manage'],
+        requiredPermissions: ['accounting.read', 'accounting.journal.view', 'accounting.coa.view'],
       },
       {
         id: 'reconciliation',
         labelAr: 'المصالحات والتقارير المالية',
         labelEn: 'Reconciliation & Reports',
         icon: Scale,
-        requiredPermissions: ['accounting.read', 'accounting.manage'],
+        requiredPermissions: [
+          'accounting.read',
+          'accounting.reconciliation.view',
+          'reconciliation.ar_ap.view',
+          'accounting.reports.view',
+          'accounting.ledger.view',
+        ],
       },
       {
         id: 'period-closing',
         labelAr: 'إقفال الفترات المالية',
         labelEn: 'Financial Period Closing',
         icon: Lock,
-        requiredPermissions: ['accounting.read', 'accounting.manage'],
+        requiredPermissions: ['accounting.period.view', 'accounting.period.close', 'accounting.read'],
       },
     ],
   },
@@ -250,14 +272,14 @@ export const NAVIGATION_GROUPS: NavGroupConfig[] = [
         labelAr: 'الفوترة الإلكترونية ZATCA',
         labelEn: 'ZATCA E-Invoicing',
         icon: QrCode,
-        requiredPermissions: ['zatca.read', 'zatca.manage'],
+        requiredPermissions: ['zatca.view', 'zatca.config.manage', 'zatca.egs.manage', 'zatca.documents.submit'],
       },
       {
         id: 'audit',
         labelAr: 'سجل الرقابة Audit',
         labelEn: 'Audit Log',
         icon: FileText,
-        requiredPermissions: ['audit.read', 'audit.manage'],
+        requiredPermissions: ['audit.read'],
       },
       {
         id: 'settings',
@@ -297,3 +319,34 @@ export const NAVIGATION_GROUPS: NavGroupConfig[] = [
     ],
   },
 ];
+
+export interface NavAccessContext {
+  isPlatformAdmin?: boolean;
+  isCashierOnly?: boolean;
+  activeIndustries: string[];
+  hasPermission: (code: string) => boolean;
+}
+
+/**
+ * Single authoritative navigation & route access predicate shared by Sidebar, CommandPalette, and App route guard.
+ * Fail-closed: if requiredPermissions is non-empty, user must hold at least one matching permission.
+ */
+export function canAccessNavItem(item: NavItemConfig, ctx: NavAccessContext): boolean {
+  if (item.requiresPlatformAdmin && !ctx.isPlatformAdmin) return false;
+  if (ctx.isCashierOnly && !item.cashierAllowed) return false;
+  if (item.requiredIndustry && !ctx.activeIndustries.includes(item.requiredIndustry)) {
+    return false;
+  }
+  if (!item.requiredPermissions || item.requiredPermissions.length === 0) {
+    return true;
+  }
+  return item.requiredPermissions.some((perm) => ctx.hasPermission(perm));
+}
+
+export function findNavItem(tab: NavTab): NavItemConfig | undefined {
+  for (const group of NAVIGATION_GROUPS) {
+    const found = group.items.find((item) => item.id === tab);
+    if (found) return found;
+  }
+  return undefined;
+}

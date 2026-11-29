@@ -3,10 +3,13 @@ import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { RateLimitGuard } from './common/guards/rate-limit.guard';
+import { TenantContextGuard } from './common/guards/tenant-context.guard';
+import { PermissionsGuard } from './common/guards/permissions.guard';
 import { IdempotencyInterceptor } from './common/interceptors/idempotency.interceptor';
 import { DatabaseModule } from './database/database.module';
 import { AuditModule } from './modules/audit/audit.module';
 import { IamModule } from './modules/iam/iam.module';
+import { CompanyReadinessModule } from './modules/company-readiness/company-readiness.module';
 import { TenantModule } from './modules/tenant/tenant.module';
 import { CatalogModule } from './modules/catalog/catalog.module';
 import { InventoryModule } from './modules/inventory/inventory.module';
@@ -30,6 +33,7 @@ import { SaasModule } from './modules/saas/saas.module';
     AuditModule,
     OperationsFrameworkModule,
     IamModule,
+    CompanyReadinessModule,
     TenantModule,
     CatalogModule,
     MediaModule,
@@ -52,6 +56,14 @@ import { SaasModule } from './modules/saas/saas.module';
     {
       provide: APP_GUARD,
       useClass: RateLimitGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: TenantContextGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: PermissionsGuard,
     },
     {
       provide: APP_INTERCEPTOR,

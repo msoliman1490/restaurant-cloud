@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { apiClient } from '../api/client';
+import { apiClient, generateIdempotencyKey } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useLocale } from '../context/LocaleContext';
@@ -125,6 +125,7 @@ export const CompaniesView: React.FC = () => {
 
   const handleSaveEntity = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setIsSubmitting(true);
     setError(null);
     setEntityModalError(null);
@@ -139,6 +140,7 @@ export const CompaniesView: React.FC = () => {
       } else {
         await apiClient.request('/legal-entities', {
           method: 'POST',
+          idempotencyKey: generateIdempotencyKey('legal-entity'),
           body: JSON.stringify(entityForm),
         });
         msg = 'تم إنشاء الشركة القانونية بنجاح';

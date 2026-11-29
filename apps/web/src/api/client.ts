@@ -24,6 +24,17 @@ export class ForbiddenError extends ApiError {
   }
 }
 
+export interface ApiRequestOptions extends RequestInit {
+  idempotencyKey?: string;
+}
+
+export function generateIdempotencyKey(prefix = 'rc'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 type UnauthorizedHandler = () => void;
 
 class ApiClient {
@@ -47,18 +58,23 @@ class ApiClient {
 
   async request<T>(
     endpoint: string,
-    options: RequestInit = {},
+    options: ApiRequestOptions = {},
     timeoutMs = 15000
   ): Promise<T> {
+    const { idempotencyKey, ...fetchOptions } = options;
     const stripped = endpoint.replace(/^\/api\/v1(?=\/|$)/, '');
     const cleanEndpoint = stripped.startsWith('/') ? stripped : `/${stripped}`;
     const url = `${this.baseUrl}${cleanEndpoint}`;
 
-    const headers = new Headers(options.headers || {});
+    const headers = new Headers(fetchOptions.headers || {});
     headers.set('Accept', 'application/json');
 
-    if (options.body !== undefined && !(options.body instanceof FormData)) {
+    if (fetchOptions.body !== undefined && !(fetchOptions.body instanceof FormData)) {
       headers.set('Content-Type', 'application/json');
+    }
+
+    if (idempotencyKey && !headers.has('Idempotency-Key')) {
+      headers.set('Idempotency-Key', idempotencyKey);
     }
 
     if (this.token) {
@@ -70,7 +86,7 @@ class ApiClient {
 
     try {
       const response = await fetch(url, {
-        ...options,
+        ...fetchOptions,
         headers,
         signal: controller.signal,
       });
@@ -107,16 +123,26 @@ class ApiClient {
         throw new UnauthorizedError();
       }
 
-      // Handle 403 Forbidden
+      // Handle 403 Forbidden (supports GlobalExceptionFilter { error: { message } } and flat { message })
       if (response.status === 403) {
         let errorMsg = 'غير مصرح بالوصول إلى هذه البيانات أو الخاصية.';
         try {
           const errJson = await response.json();
-          if (errJson.message) errorMsg = errJson.message;
+          const nested = errJson?.error?.message;
+          if (nested) {
+            errorMsg = Array.isArray(nested) ? nested.join('، ') : String(nested);
+          } else if (errJson?.message) {
+            errorMsg = Array.isArray(errJson.message) ? errJson.message.join('، ') : String(errJson.message);
+          }
         } catch {
           // Fallback
         }
         throw new ForbiddenError(errorMsg);
+      }
+
+      // Handle 204 No Content cleanly
+      if (response.status === 204) {
+        return undefined as T;
       }
 
       // Parse JSON body
@@ -159,7 +185,16 @@ class ApiClient {
         throw new ApiError(response.status, errorMsg, json);
       }
 
-      return (json.data !== undefined ? json.data : (json as unknown)) as T;
+      // Only unwrap standard { success: true, data } envelopes so non-enveloped paginated responses
+      // (e.g. ZATCA { data: rows, total, page, limit, totalPages }) preserve pagination metadata.
+      const isStandardEnvelope =
+        json !== null &&
+        typeof json === 'object' &&
+        'success' in json &&
+        json.success === true &&
+        'data' in json;
+
+      return (isStandardEnvelope ? json.data : (json as unknown)) as T;
     } catch (err: unknown) {
       clearTimeout(timeoutId);
 
@@ -181,11 +216,11 @@ class ApiClient {
     }
   }
 
-  get<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  get<T>(endpoint: string, options?: ApiRequestOptions): Promise<T> {
     return this.request<T>(endpoint, { ...options, method: 'GET' });
   }
 
-  post<T>(endpoint: string, body: unknown, options?: RequestInit): Promise<T> {
+  post<T>(endpoint: string, body: unknown, options?: ApiRequestOptions): Promise<T> {
     return this.request<T>(endpoint, {
       ...options,
       method: 'POST',
@@ -193,7 +228,7 @@ class ApiClient {
     });
   }
 
-  put<T>(endpoint: string, body: unknown, options?: RequestInit): Promise<T> {
+  put<T>(endpoint: string, body: unknown, options?: ApiRequestOptions): Promise<T> {
     return this.request<T>(endpoint, {
       ...options,
       method: 'PUT',
@@ -201,7 +236,7 @@ class ApiClient {
     });
   }
 
-  patch<T>(endpoint: string, body: unknown, options?: RequestInit): Promise<T> {
+  patch<T>(endpoint: string, body: unknown, options?: ApiRequestOptions): Promise<T> {
     return this.request<T>(endpoint, {
       ...options,
       method: 'PATCH',
@@ -209,7 +244,7 @@ class ApiClient {
     });
   }
 
-  delete<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  delete<T>(endpoint: string, options?: ApiRequestOptions): Promise<T> {
     return this.request<T>(endpoint, { ...options, method: 'DELETE' });
   }
 }

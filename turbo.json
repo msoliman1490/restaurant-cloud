@@ -14,12 +14,33 @@
       "dependsOn": ["^build"]
     },
     "test": {
-      "dependsOn": ["^build"]
+      "dependsOn": ["^build"],
+      "cache": false
     },
     "test:local": {
-      "dependsOn": ["^build"]
+      "dependsOn": ["^build"],
+      "cache": false
+    },
+    "test:unit": {
+      "dependsOn": ["^build"],
+      "cache": false
     },
     "test:integration": {
+      "cache": false
+    },
+    "test:integration:db": {
+      "cache": false
+    },
+    "test:integration:live": {
+      "cache": false
+    },
+    "test:services": {
+      "cache": false
+    },
+    "test:pg18": {
+      "cache": false
+    },
+    "test:all": {
       "cache": false
     },
     "dev": {

@@ -5,6 +5,8 @@ import {
   UnauthorizedException,
   ForbiddenException,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import { DatabaseService } from '../../database/database.service';
 import { TenantContextService } from '../context/tenant-context.service';
 import { CryptoUtil } from '../../modules/iam/crypto.util';
@@ -54,11 +56,23 @@ export function invalidateTenantCache(tenantId?: string, userId?: string): void 
 export class TenantContextGuard implements CanActivate {
   constructor(
     private readonly dbService: DatabaseService,
-    private readonly contextService: TenantContextService
+    private readonly contextService: TenantContextService,
+    private readonly reflector: Reflector
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (isPublic === true) {
+      return true;
+    }
+
     const request = context.switchToHttp().getRequest();
+    if (request.tenantContext && request.userScopes) {
+      return true;
+    }
     const authHeader = request.headers.authorization;
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -123,18 +137,23 @@ export class TenantContextGuard implements CanActivate {
       throw new ForbiddenException('User is not an active member of this tenant');
     }
 
-    // 4-5. Fetch Active Scopes & Permissions for this Membership in parallel
-    const [scopes, userPermissions] = await Promise.all([
-      db
-        .select()
-        .from(membershipScopes)
-        .where(eq(membershipScopes.membershipId, membership.id)),
-      db
-        .select({ code: permissions.code })
-        .from(rolePermissions)
-        .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
-        .where(eq(rolePermissions.roleId, membership.roleId)),
-    ]);
+    // 4-5. Fetch Active Scopes & Permissions for this Membership inside Tenant RLS Context
+    // (membership_scopes has strict tenant RLS requiring app.current_tenant_id)
+    const [scopes, userPermissions] = await this.dbService.withTenantContext(
+      { tenantId, userId, scopes: [] },
+      async (tx) =>
+        Promise.all([
+          tx
+            .select()
+            .from(membershipScopes)
+            .where(eq(membershipScopes.membershipId, membership.id)),
+          tx
+            .select({ code: permissions.code })
+            .from(rolePermissions)
+            .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
+            .where(eq(rolePermissions.roleId, membership.roleId)),
+        ]),
+    );
 
     const permissionCodes = userPermissions.map((p) => p.code);
 

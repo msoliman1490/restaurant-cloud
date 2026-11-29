@@ -349,8 +349,9 @@ export const PosView: React.FC<PosViewProps> = ({
     return unsub;
   }, [refreshOfflineCount]);
 
-  const defaultDeviceId = hierarchy?.devices?.find((d) => d.branchId === activeBranch?.id)?.id || hierarchy?.devices?.[0]?.id || '';
-  const defaultWarehouseId = hierarchy?.warehouses?.find((w) => w.branchId === activeBranch?.id)?.id || hierarchy?.warehouses?.[0]?.id || '';
+  // Strict branch-scoped device & warehouse lookup — zero silent cross-branch fallback
+  const defaultDeviceId = hierarchy?.devices?.find((d) => d.branchId === activeBranch?.id)?.id || '';
+  const defaultWarehouseId = hierarchy?.warehouses?.find((w) => w.branchId === activeBranch?.id)?.id || '';
 
   const loadPosCatalog = useCallback(async () => {
     setLoading(true);
@@ -1480,11 +1481,13 @@ export const PosView: React.FC<PosViewProps> = ({
               </button>
             </div>
             <div className="p-6 overflow-y-auto flex-1">
-              <PosShiftClosingView
-                legalEntityId={activeLegalEntity?.id || '00000000-0000-0000-0000-000000000001'}
-                theme={posTheme}
-                defaultBranchId={activeBranch?.id || ''}
-              />
+              {activeLegalEntity?.id ? (
+                <PosShiftClosingView
+                  legalEntityId={activeLegalEntity.id}
+                  theme={posTheme}
+                  defaultBranchId={activeBranch?.id || ''}
+                />
+              ) : null}
             </div>
           </div>
         </div>

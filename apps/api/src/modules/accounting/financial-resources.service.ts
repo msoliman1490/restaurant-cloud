@@ -153,9 +153,10 @@ export class FinancialResourcesService {
   }
 
   async listCashVaults(context: TenantContext, legalEntityId: string, branchId?: string) {
-    if (context.userScopes && branchId) {
-      this.opsFramework.verifyScope(context, context.userScopes, { legalEntityId, branchId });
-    }
+    this.opsFramework.verifyScope(context, context.userScopes, {
+      legalEntityId,
+      branchId: branchId ?? undefined,
+    });
 
     return await this.dbService.withTenantContext(context, async (tx) => {
       const conditions = [
@@ -218,12 +219,10 @@ export class FinancialResourcesService {
 
       if (!vault) throw new NotFoundException('الخزينة غير موجودة');
 
-      if (context.userScopes && vault.branchId) {
-        this.opsFramework.verifyScope(context, context.userScopes, {
-          legalEntityId: vault.legalEntityId,
-          branchId: vault.branchId,
-        });
-      }
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: vault.legalEntityId,
+        branchId: vault.branchId ?? undefined,
+      });
 
       return vault;
     });
@@ -239,12 +238,10 @@ export class FinancialResourcesService {
 
       if (!vault) throw new NotFoundException('الخزينة غير موجودة');
 
-      if (context.userScopes && vault.branchId) {
-        this.opsFramework.verifyScope(context, context.userScopes, {
-          legalEntityId: vault.legalEntityId,
-          branchId: vault.branchId,
-        });
-      }
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: vault.legalEntityId,
+        branchId: vault.branchId ?? undefined,
+      });
 
       const updates: any = {};
       if (dto.nameAr) updates.nameAr = dto.nameAr;
@@ -272,12 +269,10 @@ export class FinancialResourcesService {
 
       if (!vault) throw new NotFoundException('الخزينة غير موجودة');
 
-      if (context.userScopes && vault.branchId) {
-        this.opsFramework.verifyScope(context, context.userScopes, {
-          legalEntityId: vault.legalEntityId,
-          branchId: vault.branchId,
-        });
-      }
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: vault.legalEntityId,
+        branchId: vault.branchId ?? undefined,
+      });
 
       const rows = await tx
         .select({
@@ -312,6 +307,11 @@ export class FinancialResourcesService {
         .limit(1);
 
       if (!vault) throw new NotFoundException('الخزينة غير موجودة');
+
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: vault.legalEntityId,
+        branchId: vault.branchId ?? undefined,
+      });
 
       // Rule 1: Prohibit deleting vaults with financial movements
       const [hasTx] = await tx
@@ -448,9 +448,10 @@ export class FinancialResourcesService {
   }
 
   async listBankAccounts(context: TenantContext, legalEntityId: string, branchId?: string) {
-    if (context.userScopes && branchId) {
-      this.opsFramework.verifyScope(context, context.userScopes, { legalEntityId, branchId });
-    }
+    this.opsFramework.verifyScope(context, context.userScopes, {
+      legalEntityId,
+      branchId: branchId ?? undefined,
+    });
 
     return await this.dbService.withTenantContext(context, async (tx) => {
       // If branchId is specified, filter bank accounts that are authorized for this branch OR have no branch restrictions
@@ -533,6 +534,10 @@ export class FinancialResourcesService {
         .limit(1);
 
       if (!bank) throw new NotFoundException('الحساب البنكي غير موجود');
+
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: bank.legalEntityId,
+      });
 
       const authorizedBranches = await tx
         .select({

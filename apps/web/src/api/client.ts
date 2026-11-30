@@ -188,6 +188,9 @@ class ApiClient {
         } else if (response.status === 404) {
           errorCode = 'ENDPOINT_NOT_FOUND';
           fallbackMessage = `نقطة النهاية المطلوبة غير متوفرة على الخادم (${cleanEndpoint}).`;
+        } else if (response.status === 405) {
+          errorCode = 'METHOD_NOT_ALLOWED';
+          fallbackMessage = `طريقة الطلب غير مدعومة على هذا المسار (405). يرجى التحقق من توجيه طلبات /api/v1 إلى خادم الـ Backend وليس إلى الاستضافة الثابتة.`;
         } else if (contentType.includes('text/html') || rawText.trim().startsWith('<!')) {
           errorCode = 'UNEXPECTED_HTML_RESPONSE';
           fallbackMessage = `تعذر الوصول إلى خدمة الـ API (تم استلام صفحة HTML بدلاً من استجابة JSON، رمز ${response.status}). يرجى التحقق من إعداد توجيه /api/v1.`;
@@ -202,6 +205,14 @@ class ApiClient {
             ? `تم تجاوز الحد المسموح من المحاولات. يرجى الانتظار ${retryAfterSeconds} ثانية ثم إعادة المحاولة.`
             : 'تم تجاوز الحد المسموح من المحاولات. يرجى الانتظار قليلاً ثم إعادة المحاولة.';
           throw new ApiError(429, rateMsg, json, 'RATE_LIMITED', retryAfterSeconds);
+        }
+
+        if (response.status === 405) {
+          const methodMsg =
+            (typeof json?.error === 'object' && json?.error?.message) ||
+            json?.message ||
+            'طريقة الطلب غير مدعومة على هذا المسار (405). يرجى التحقق من توجيه طلبات /api/v1 إلى خادم الـ Backend وليس إلى الاستضافة الثابتة.';
+          throw new ApiError(405, String(methodMsg), json, 'METHOD_NOT_ALLOWED', retryAfterSeconds);
         }
 
         const errorCode =

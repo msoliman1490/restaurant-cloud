@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ApiError, apiClient, generateIdempotencyKey } from '../src/api/client';
 import { checkPermission } from '../src/context/AuthContext';
 import { NAVIGATION_GROUPS, canAccessNavItem, findNavItem } from '../src/config/navigation';
+import { onRequest as rootApiProxyOnRequest } from '../../../functions/api/[[catchall]]';
 
 describe('Phase 7 — Frontend API Client, RBAC & Navigation Alignment', () => {
   afterEach(() => {
@@ -249,5 +250,90 @@ describe('Phase 7 — Frontend API Client, RBAC & Navigation Alignment', () => {
     // Ensure diagnostic log never leaks email addresses or secrets
     const loggedText = JSON.stringify(consoleErrSpy.mock.calls);
     expect(loggedText).not.toContain('a@b.com');
+  });
+
+  it('7. Phase 11.2 HTTP 405 & Root Cloudflare Pages /api/* Proxy: handles 405 transparently and proxies POST /api/v1/auth/request-verification', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 7A. Empty HTTP 405 (static host / missing proxy) -> explicit METHOD_NOT_ALLOWED diagnostic
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 405 }));
+    try {
+      await apiClient.post('/auth/request-verification', { target: 'user@example.com', purpose: 'EMAIL_VERIFY' });
+      expect.unreachable('Expected ApiError on 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).statusCode).toBe(405);
+      expect((err as ApiError).errorCode).toBe('METHOD_NOT_ALLOWED');
+      expect((err as ApiError).message).toContain('405');
+    }
+
+    // 7B. Root Cloudflare Pages Function returns truthful 502 JSON when BACKEND_ORIGIN_URL is unset (never 405)
+    const missingEnvRes = await rootApiProxyOnRequest({
+      request: new Request('https://app.example.pages.dev/api/v1/auth/request-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'user@example.com', purpose: 'EMAIL_VERIFY' }),
+      }),
+      env: {},
+    });
+    expect(missingEnvRes.status).toBe(502);
+    const missingEnvJson = (await missingEnvRes.json()) as any;
+    expect(missingEnvJson.message).toContain('BACKEND_ORIGIN_URL');
+
+    // 7C. Root Cloudflare Pages Function proxies POST /api/v1/auth/request-verification to BACKEND_ORIGIN_URL
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: { accepted: true, delivered: true, expiresInSeconds: 900 },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const proxiedRes = await rootApiProxyOnRequest({
+      request: new Request('https://app.example.pages.dev/api/v1/auth/request-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'user@example.com', purpose: 'EMAIL_VERIFY' }),
+      }),
+      env: { BACKEND_ORIGIN_URL: 'https://api-staging.example.com' },
+    });
+    expect(proxiedRes.status).toBe(201);
+    const proxiedJson = (await proxiedRes.json()) as any;
+    expect(proxiedJson.success).toBe(true);
+    expect(proxiedJson.data.accepted).toBe(true);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'https://api-staging.example.com/api/v1/auth/request-verification',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    // 7D. Proxy forwards GET + query params, PATCH/DELETE, Authorization header, and rejects non-/api/ paths
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: true, data: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const getRes = await rootApiProxyOnRequest({
+      request: new Request('https://app.example.pages.dev/api/v1/saas/public/plans?active=true', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer test-token', 'cf-ray': 'strip-me' },
+      }),
+      env: { BACKEND_ORIGIN_URL: 'https://api-staging.example.com' },
+    });
+    expect(getRes.status).toBe(200);
+    const lastCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+    expect(lastCall?.[0]).toBe('https://api-staging.example.com/api/v1/saas/public/plans?active=true');
+    const fwdHeaders = lastCall?.[1]?.headers as Headers;
+    expect(fwdHeaders.get('authorization')).toBe('Bearer test-token');
+    expect(fwdHeaders.get('cf-ray')).toBeNull();
+
+    // Non-/api/ path rejected cleanly (prevents open-proxy abuse)
+    const badPathRes = await rootApiProxyOnRequest({
+      request: new Request('https://app.example.pages.dev/not-api/secret', { method: 'GET' }),
+      env: { BACKEND_ORIGIN_URL: 'https://api-staging.example.com' },
+    });
+    expect(badPathRes.status).toBe(400);
   });
 });

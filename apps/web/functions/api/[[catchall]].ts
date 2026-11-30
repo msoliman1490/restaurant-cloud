@@ -37,18 +37,77 @@ export async function onRequest(context: EventContext): Promise<Response> {
     );
   }
 
-  // 2. Construct destination target URL
-  const originalUrl = new URL(request.url);
-  const targetUrl = new URL(originalUrl.pathname + originalUrl.search, backendOrigin);
+  // 2. Validate backend origin and construct destination target URL (prevents open-proxy / SSRF)
+  let originUrl: URL;
+  try {
+    originUrl = new URL(backendOrigin);
+    if (originUrl.protocol !== 'https:' && originUrl.protocol !== 'http:') {
+      throw new Error('Invalid protocol');
+    }
+  } catch {
+    return new Response(
+      JSON.stringify({
+        statusCode: 502,
+        error: 'Bad Gateway',
+        message: 'Backend origin service configuration is invalid.',
+      }),
+      {
+        status: 502,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      }
+    );
+  }
 
-  // 3. Prepare proxy headers (preserves Authorization, Cookies, Content-Type)
+  const originalUrl = new URL(request.url);
+  if (!originalUrl.pathname.startsWith('/api/')) {
+    return new Response(
+      JSON.stringify({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid API proxy path.',
+      }),
+      {
+        status: 400,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      }
+    );
+  }
+
+  const targetUrl = new URL(originalUrl.pathname + originalUrl.search, originUrl);
+  if (targetUrl.origin !== originUrl.origin) {
+    return new Response(
+      JSON.stringify({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Disallowed target origin.',
+      }),
+      {
+        status: 400,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      }
+    );
+  }
+
+  // 3. Prepare proxy headers (preserves Authorization, Cookies, Content-Type; strips hop-by-hop & CF internals)
   const forwardedHeaders = new Headers(request.headers);
   forwardedHeaders.set('X-Forwarded-Host', originalUrl.host);
   forwardedHeaders.set('X-Forwarded-Proto', originalUrl.protocol.replace(':', ''));
-  // Strip Cloudflare-internal headers before forwarding
-  forwardedHeaders.delete('cf-connecting-ip');
-  forwardedHeaders.delete('cf-ray');
-  forwardedHeaders.delete('cf-visitor');
+  for (const h of [
+    'host',
+    'connection',
+    'keep-alive',
+    'transfer-encoding',
+    'te',
+    'upgrade',
+    'cf-connecting-ip',
+    'cf-ray',
+    'cf-visitor',
+  ]) {
+    forwardedHeaders.delete(h);
+  }
 
   // 4. Handle request body (avoid passing body for GET/HEAD)
   const isBodyAllowed = request.method !== 'GET' && request.method !== 'HEAD';

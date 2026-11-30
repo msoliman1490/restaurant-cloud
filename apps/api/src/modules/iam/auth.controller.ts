@@ -6,6 +6,7 @@ import {
   Put,
   Param,
   Body,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
@@ -44,9 +45,9 @@ export class AuthController {
 
   @Public()
   @Post('auth/forgot-password')
-  async forgotPassword(@Body() body: unknown) {
+  async forgotPassword(@Body() body: unknown, @Req() req?: { ip?: string }) {
     const validatedDto = ForgotPasswordRequestSchema.parse(body);
-    const data = await this.authService.forgotPassword(validatedDto);
+    const data = await this.authService.forgotPassword(validatedDto, req?.ip);
     return {
       success: true,
       data,
@@ -66,9 +67,9 @@ export class AuthController {
 
   @Public()
   @Post('auth/request-verification')
-  async requestVerification(@Body() body: unknown) {
+  async requestVerification(@Body() body: unknown, @Req() req?: { ip?: string }) {
     const validatedDto = RequestVerificationSchema.parse(body);
-    const data = await this.authService.requestVerification(validatedDto);
+    const data = await this.authService.requestVerification(validatedDto, req?.ip);
     return {
       success: true,
       data,

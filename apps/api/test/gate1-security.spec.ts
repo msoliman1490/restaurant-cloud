@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { createHmac } from 'crypto';
 import { CryptoUtil } from '../src/modules/iam/crypto.util';
 import { PermissionsGuard } from '../src/common/guards/permissions.guard';
 import { Reflector } from '@nestjs/core';
@@ -53,6 +54,92 @@ describe('Gate 1: Identity, Tenancy & Security Test Suite', () => {
       // Expired 10 seconds ago
       const token = CryptoUtil.signToken(payload, -10);
       expect(CryptoUtil.verifyToken(token)).toBeNull();
+    });
+
+    it('Phase 12A.1: should reject signed JWTs missing mandatory exp, iss, or aud claims or with mismatched values', () => {
+      const secret = process.env.JWT_SECRET || 'restaurant_cloud_secure_dev_jwt_key_2026_min_32_chars';
+      const now = Math.floor(Date.now() / 1000);
+      const forgeToken = (claims: Record<string, unknown>) => {
+        const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+        const claimsB64 = Buffer.from(JSON.stringify(claims)).toString('base64url');
+        const sig = createHmac('sha256', secret).update(`${headerB64}.${claimsB64}`).digest('base64url');
+        return `${headerB64}.${claimsB64}.${sig}`;
+      };
+
+      // Missing exp
+      expect(
+        CryptoUtil.verifyToken(
+          forgeToken({ userId: 'u1', tenantId: 't1', iss: 'restaurant-cloud', aud: 'restaurant-cloud-api' })
+        )
+      ).toBeNull();
+
+      // Missing iss
+      expect(
+        CryptoUtil.verifyToken(
+          forgeToken({ userId: 'u1', tenantId: 't1', exp: now + 300, aud: 'restaurant-cloud-api' })
+        )
+      ).toBeNull();
+
+      // Wrong iss
+      expect(
+        CryptoUtil.verifyToken(
+          forgeToken({ userId: 'u1', tenantId: 't1', exp: now + 300, iss: 'evil-issuer', aud: 'restaurant-cloud-api' })
+        )
+      ).toBeNull();
+
+      // Missing aud
+      expect(
+        CryptoUtil.verifyToken(
+          forgeToken({ userId: 'u1', tenantId: 't1', exp: now + 300, iss: 'restaurant-cloud' })
+        )
+      ).toBeNull();
+
+      // Wrong aud (token type confusion defense)
+      expect(
+        CryptoUtil.verifyToken(
+          forgeToken({ userId: 'u1', tenantId: 't1', exp: now + 300, iss: 'restaurant-cloud', aud: 'mfa-challenge' })
+        )
+      ).toBeNull();
+
+      // Custom audience accepted ONLY when expectedAudience matches
+      const scopedToken = CryptoUtil.signToken(
+        { userId: 'u1', tenantId: 't1' },
+        300,
+        { audience: 'restaurant-cloud-mfa-challenge' }
+      );
+      expect(CryptoUtil.verifyToken(scopedToken)).toBeNull();
+      expect(
+        CryptoUtil.verifyToken(scopedToken, { expectedAudience: 'restaurant-cloud-mfa-challenge' })?.userId
+      ).toBe('u1');
+    });
+
+    it('Phase 12A.1: should bind OTP HMAC-SHA256 hash to code, target, and purpose and fail closed in prod without OTP_HMAC_SECRET', () => {
+      const h1 = CryptoUtil.hashVerificationCode('123456', 'User@Example.SA', 'EMAIL_VERIFY');
+      const h2 = CryptoUtil.hashVerificationCode('123456', 'user@example.sa', 'EMAIL_VERIFY');
+      const hDiffPurpose = CryptoUtil.hashVerificationCode('123456', 'user@example.sa', 'PASSWORD_RESET');
+      const hDiffTarget = CryptoUtil.hashVerificationCode('123456', 'other@example.sa', 'EMAIL_VERIFY');
+
+      expect(h1).toMatch(/^[a-f0-9]{64}$/);
+      expect(h1).toBe(h2);
+      expect(h1).not.toBe(hDiffPurpose);
+      expect(h1).not.toBe(hDiffTarget);
+
+      const savedNodeEnv = process.env.NODE_ENV;
+      const savedVitest = process.env.VITEST;
+      const savedSecret = process.env.OTP_HMAC_SECRET;
+      try {
+        process.env.NODE_ENV = 'production';
+        delete process.env.VITEST;
+        delete process.env.OTP_HMAC_SECRET;
+        expect(() => CryptoUtil.hashVerificationCode('123456', 'a@b.sa', 'EMAIL_VERIFY')).toThrow(
+          /OTP_HMAC_SECRET/
+        );
+      } finally {
+        process.env.NODE_ENV = savedNodeEnv;
+        if (savedVitest !== undefined) process.env.VITEST = savedVitest;
+        if (savedSecret !== undefined) process.env.OTP_HMAC_SECRET = savedSecret;
+        else delete process.env.OTP_HMAC_SECRET;
+      }
     });
   });
 

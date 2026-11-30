@@ -9,6 +9,17 @@ export interface TokenClaims {
   [key: string]: unknown;
 }
 
+export interface SignTokenOptions {
+  audience?: string;
+}
+
+export interface VerifyTokenOptions {
+  expectedAudience?: string;
+}
+
+const DEV_JWT_FALLBACK = 'restaurant_cloud_secure_dev_jwt_key_2026_min_32_chars';
+const DEV_OTP_HMAC_FALLBACK = 'restaurant_cloud_dev_otp_hmac_secret_2026_min_32_chars';
+
 export class CryptoUtil {
   private static readonly ISSUER = 'restaurant-cloud';
   private static readonly AUDIENCE = 'restaurant-cloud-api';
@@ -18,7 +29,7 @@ export class CryptoUtil {
     const secret = process.env.JWT_SECRET;
 
     if (isProduction) {
-      if (!secret || secret === 'restaurant_cloud_secure_dev_jwt_key_2026_min_32_chars') {
+      if (!secret || secret === DEV_JWT_FALLBACK) {
         throw new Error(
           '[FATAL SECURITY ERROR] Mandatory JWT_SECRET environment variable is missing or set to insecure default in production.'
         );
@@ -29,11 +40,41 @@ export class CryptoUtil {
       return secret;
     }
 
-    return secret || 'restaurant_cloud_secure_dev_jwt_key_2026_min_32_chars';
+    return secret || DEV_JWT_FALLBACK;
   }
 
   private static getPreviousSecret(): string | undefined {
     return process.env.JWT_PREVIOUS_SECRET;
+  }
+
+  private static getOtpHmacSecret(): string {
+    const env = (process.env.NODE_ENV || '').toLowerCase();
+    const isStrictEnv = (env === 'production' || env === 'staging') && !process.env.VITEST;
+    const secret = process.env.OTP_HMAC_SECRET?.trim();
+
+    if (isStrictEnv) {
+      if (!secret || secret === DEV_OTP_HMAC_FALLBACK || secret.length < 32) {
+        throw new Error(
+          '[FATAL SECURITY ERROR] Mandatory OTP_HMAC_SECRET environment variable is missing or shorter than 32 characters in production/staging.'
+        );
+      }
+      return secret;
+    }
+
+    return secret || DEV_OTP_HMAC_FALLBACK;
+  }
+
+  /**
+   * Keyed HMAC-SHA256 digest for OTP verification codes.
+   * Binds the code to its normalized target and purpose to prevent cross-target/cross-purpose replay.
+   */
+  static hashVerificationCode(code: string, target: string, purpose: string): string {
+    const normalizedTarget = target.trim().toLowerCase();
+    const normalizedPurpose = purpose.trim().toUpperCase();
+    const normalizedCode = code.trim();
+    return createHmac('sha256', this.getOtpHmacSecret())
+      .update(`${normalizedPurpose}:${normalizedTarget}:${normalizedCode}`)
+      .digest('hex');
   }
 
   /**
@@ -63,7 +104,11 @@ export class CryptoUtil {
   /**
    * Signs a JWT with standard claims (iss, aud, exp) and HS256 algorithm.
    */
-  static signToken(payload: TokenClaims, expiresInSeconds = 86400): string {
+  static signToken(
+    payload: TokenClaims,
+    expiresInSeconds = 86400,
+    options?: SignTokenOptions
+  ): string {
     const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
     const now = Math.floor(Date.now() / 1000);
     const exp = now + expiresInSeconds;
@@ -72,7 +117,7 @@ export class CryptoUtil {
       JSON.stringify({
         ...payload,
         iss: this.ISSUER,
-        aud: this.AUDIENCE,
+        aud: options?.audience ?? this.AUDIENCE,
         iat: now,
         exp,
       })
@@ -89,9 +134,12 @@ export class CryptoUtil {
    * Validates JWT:
    * 1. Algorithm allowlisting (strictly 'HS256').
    * 2. Timing-safe signature check with rotation fallback.
-   * 3. Claims validation (iss, aud, exp).
+   * 3. Mandatory claims validation (exp, iss, aud).
    */
-  static verifyToken<T extends TokenClaims = TokenClaims>(token: string): T | null {
+  static verifyToken<T extends TokenClaims = TokenClaims>(
+    token: string,
+    options?: VerifyTokenOptions
+  ): T | null {
     try {
       const parts = token.split('.');
       if (parts.length !== 3) return null;
@@ -100,7 +148,7 @@ export class CryptoUtil {
 
       // 1. Algorithm Allowlisting
       const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
-      if (header.alg !== 'HS256' || header.typ !== 'JWT') {
+      if (!header || typeof header !== 'object' || header.alg !== 'HS256' || header.typ !== 'JWT') {
         return null; // Reject unexpected or 'none' algorithms
       }
 
@@ -124,18 +172,22 @@ export class CryptoUtil {
 
       if (!isValidSig) return null;
 
-      // 3. Claims Validation
+      // 3. Mandatory Claims Validation (exp, iss, aud MUST be present and valid)
       const claims = JSON.parse(Buffer.from(claimsB64, 'base64url').toString('utf8'));
-      const now = Math.floor(Date.now() / 1000);
+      if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+        return null;
+      }
 
-      if (claims.exp && claims.exp < now) {
-        return null; // Expired
+      const now = Math.floor(Date.now() / 1000);
+      if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= now) {
+        return null; // Missing, invalid, or expired exp claim
       }
-      if (claims.iss && claims.iss !== this.ISSUER) {
-        return null; // Invalid Issuer
+      if (typeof claims.iss !== 'string' || claims.iss !== this.ISSUER) {
+        return null; // Missing or invalid Issuer
       }
-      if (claims.aud && claims.aud !== this.AUDIENCE) {
-        return null; // Invalid Audience
+      const expectedAudience = options?.expectedAudience ?? this.AUDIENCE;
+      if (typeof claims.aud !== 'string' || claims.aud !== expectedAudience) {
+        return null; // Missing or mismatched Audience (prevents token type confusion)
       }
 
       return claims as T;

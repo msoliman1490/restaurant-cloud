@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { createHash, createHmac } from 'crypto';
-import { eq, inArray } from 'drizzle-orm';
+import { createHmac } from 'crypto';
+import { and, eq, inArray } from 'drizzle-orm';
+import { CryptoUtil } from '../src/modules/iam/crypto.util';
 import * as fs from 'fs';
 import * as path from 'path';
 import { cleanupTestTenants } from './helpers/cleanup-test-tenant';
@@ -218,11 +219,16 @@ describe('SaaS Onboarding, Auth Hardening, Subscriptions & Super Admin (Live API
 
     // Update latest token hash in DB to a known test code to verify end-to-end OTP validation
     const knownOtp = '654321';
-    const knownHash = createHash('sha256').update(knownOtp).digest('hex');
+    const knownHash = CryptoUtil.hashVerificationCode(knownOtp, ownerEmail, 'EMAIL_VERIFY');
     await db
       .update(authVerificationTokens)
       .set({ tokenHash: knownHash })
-      .where(eq(authVerificationTokens.target, ownerEmail));
+      .where(
+        and(
+          eq(authVerificationTokens.target, ownerEmail),
+          eq(authVerificationTokens.purpose, 'EMAIL_VERIFY')
+        )
+      );
 
     const verifyOtp = await apiCall('/auth/verify-contact', {
       method: 'POST',
@@ -249,8 +255,15 @@ describe('SaaS Onboarding, Auth Hardening, Subscriptions & Super Admin (Live API
     const knownResetCode = '778899';
     await db
       .update(authVerificationTokens)
-      .set({ tokenHash: createHash('sha256').update(knownResetCode).digest('hex') })
-      .where(eq(authVerificationTokens.target, ownerEmail));
+      .set({
+        tokenHash: CryptoUtil.hashVerificationCode(knownResetCode, ownerEmail, 'PASSWORD_RESET'),
+      })
+      .where(
+        and(
+          eq(authVerificationTokens.target, ownerEmail),
+          eq(authVerificationTokens.purpose, 'PASSWORD_RESET')
+        )
+      );
 
     const resetRes = await apiCall('/auth/reset-password', {
       method: 'POST',

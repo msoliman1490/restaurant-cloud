@@ -5,9 +5,12 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  ServiceUnavailableException,
+  HttpException,
+  HttpStatus,
   Optional,
 } from '@nestjs/common';
-import { createHash, randomInt, timingSafeEqual } from 'crypto';
+import { randomInt, timingSafeEqual } from 'crypto';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
 import { CryptoUtil } from './crypto.util';
@@ -42,6 +45,14 @@ import {
 import { TenantContext, TenantStatus } from '@restaurant-cloud/domain-kernel';
 import { eq, and, or, isNull, desc, gt, inArray, sql } from 'drizzle-orm';
 
+const OTP_COOLDOWN_MS = 60_000;
+const OTP_TTL_MINUTES = 15;
+const OTP_MAX_ATTEMPTS = 5;
+const LOGIN_MAX_FAILED_ATTEMPTS = 5;
+// Valid scrypt format (32 hex salt : 128 hex key) used to equalize timing when email does not exist
+const DUMMY_PASSWORD_HASH =
+  '00000000000000000000000000000000:' + '0'.repeat(128);
+
 @Injectable()
 export class AuthService {
   private readonly emailDelivery: EmailDeliveryService;
@@ -56,15 +67,18 @@ export class AuthService {
 
   async login(dto: LoginRequest) {
     const db = this.dbService.db;
+    const normalizedEmail = dto.email.trim().toLowerCase();
 
     // 1. Find User by email
     const [user] = await db
       .select()
       .from(users)
-      .where(eq(users.email, dto.email.toLowerCase()))
+      .where(eq(users.email, normalizedEmail))
       .limit(1);
 
     if (!user) {
+      // Mitigate timing-based email enumeration
+      await CryptoUtil.verifyPassword(dto.password, DUMMY_PASSWORD_HASH);
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -81,13 +95,23 @@ export class AuthService {
     // 2. Verify Password
     const isValid = await CryptoUtil.verifyPassword(dto.password, user.passwordHash);
     if (!isValid) {
-      const nextAttempts = (user.failedLoginAttempts ?? 0) + 1;
-      const shouldLock = nextAttempts >= 5;
+      // Atomic SQL increment + auto-reset when prior lock has expired + 15m lockout at threshold
       await db
         .update(users)
         .set({
-          failedLoginAttempts: nextAttempts,
-          lockedUntil: shouldLock ? new Date(Date.now() + 15 * 60 * 1000) : null,
+          failedLoginAttempts: sql`CASE
+            WHEN ${users.lockedUntil} IS NOT NULL AND ${users.lockedUntil} <= NOW() THEN 1
+            ELSE COALESCE(${users.failedLoginAttempts}, 0) + 1
+          END`,
+          lockedUntil: sql`CASE
+            WHEN (
+              CASE
+                WHEN ${users.lockedUntil} IS NOT NULL AND ${users.lockedUntil} <= NOW() THEN 1
+                ELSE COALESCE(${users.failedLoginAttempts}, 0) + 1
+              END
+            ) >= ${LOGIN_MAX_FAILED_ATTEMPTS} THEN NOW() + INTERVAL '15 minutes'
+            ELSE NULL
+          END`,
         })
         .where(eq(users.id, user.id));
       throw new UnauthorizedException('Invalid email or password');
@@ -201,8 +225,13 @@ export class AuthService {
     };
   }
 
-  private hashVerificationCode(code: string): string {
-    return createHash('sha256').update(code.trim()).digest('hex');
+  private hashVerificationCode(code: string, target: string, purpose: string): string {
+    return CryptoUtil.hashVerificationCode(code, target, purpose);
+  }
+
+  private generateSixDigitOtp(): string {
+    // Upper bound is exclusive in crypto.randomInt, so 1_000_000 yields 100000..999999 uniformly
+    return String(randomInt(100000, 1000000));
   }
 
   private isTestEnv(): boolean {
@@ -211,32 +240,86 @@ export class AuthService {
     return isNonProdEnv && process.env.ALLOW_DEV_OTP_PREVIEW === 'true';
   }
 
-  async requestVerification(dto: RequestVerificationRequest) {
-    const db = this.dbService.db;
-    const normalizedTarget =
-      dto.purpose === 'EMAIL_VERIFY' ? dto.target.trim().toLowerCase() : dto.target.trim();
+  private async getRecentOtpCooldownSeconds(
+    target: string,
+    purpose: string,
+    now: Date
+  ): Promise<number> {
+    const cooldownCutoff = new Date(now.getTime() - OTP_COOLDOWN_MS);
+    const [recent] = await this.dbService.db
+      .select({ createdAt: authVerificationTokens.createdAt })
+      .from(authVerificationTokens)
+      .where(
+        and(
+          eq(authVerificationTokens.target, target),
+          eq(authVerificationTokens.purpose, purpose),
+          gt(authVerificationTokens.createdAt, cooldownCutoff)
+        )
+      )
+      .orderBy(desc(authVerificationTokens.createdAt))
+      .limit(1);
 
-    if (
-      dto.purpose === 'EMAIL_VERIFY' &&
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedTarget)
-    ) {
+    if (!recent?.createdAt) return 0;
+    const elapsedMs = now.getTime() - new Date(recent.createdAt).getTime();
+    if (elapsedMs >= OTP_COOLDOWN_MS) return 0;
+    return Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000));
+  }
+
+  async requestVerification(dto: RequestVerificationRequest, ipAddress?: string) {
+    const db = this.dbService.db;
+
+    // Fail-closed for PHONE_VERIFY: never return delivered:true when no SMS/WhatsApp provider is configured
+    if (dto.purpose === 'PHONE_VERIFY') {
+      throw new ServiceUnavailableException({
+        code: 'PHONE_PROVIDER_NOT_CONFIGURED',
+        message: 'خدمة التحقق عبر الهاتف غير مفعّلة حالياً. يرجى استخدام التحقق عبر البريد الإلكتروني.',
+      });
+    }
+
+    const normalizedTarget = dto.target.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedTarget)) {
       throw new BadRequestException('يرجى إدخال عنوان بريد إلكتروني صحيح.');
     }
 
-    const code = String(randomInt(100000, 999999));
-    const tokenHash = this.hashVerificationCode(code);
-    const expiresInMinutes = 15;
-    const expiresAt = new Date(Date.now() + expiresInMinutes * 60 * 1000);
+    const now = new Date();
+    const retryAfterSeconds = await this.getRecentOtpCooldownSeconds(
+      normalizedTarget,
+      dto.purpose,
+      now
+    );
+    if (retryAfterSeconds > 0) {
+      throw new HttpException(
+        {
+          code: 'OTP_COOLDOWN_ACTIVE',
+          message: `يرجى الانتظار ${retryAfterSeconds} ثانية قبل طلب رمز تحقق جديد.`,
+          retryAfterSeconds,
+        },
+        HttpStatus.TOO_MANY_REQUESTS
+      );
+    }
+
+    const code = this.generateSixDigitOtp();
+    const tokenHash = this.hashVerificationCode(code, normalizedTarget, dto.purpose);
+    const expiresAt = new Date(now.getTime() + OTP_TTL_MINUTES * 60 * 1000);
 
     const [matchingUser] = await db
       .select({ id: users.id })
       .from(users)
-      .where(
-        dto.purpose === 'EMAIL_VERIFY'
-          ? eq(users.email, normalizedTarget)
-          : eq(users.phone, normalizedTarget)
-      )
+      .where(eq(users.email, normalizedTarget))
       .limit(1);
+
+    // Invalidate any previous unconsumed OTP challenges for the same target & purpose
+    await db
+      .update(authVerificationTokens)
+      .set({ invalidatedAt: now })
+      .where(
+        and(
+          eq(authVerificationTokens.target, normalizedTarget),
+          eq(authVerificationTokens.purpose, dto.purpose),
+          isNull(authVerificationTokens.consumedAt),
+          isNull(authVerificationTokens.invalidatedAt)
+        )
+      );
 
     const [insertedToken] = await db
       .insert(authVerificationTokens)
@@ -245,20 +328,208 @@ export class AuthService {
         target: normalizedTarget,
         purpose: dto.purpose,
         tokenHash,
+        attempts: 0,
+        maxAttempts: OTP_MAX_ATTEMPTS,
+        channel: 'EMAIL',
+        ipAddress: ipAddress?.slice(0, 64) ?? null,
         expiresAt,
       })
       .returning({ id: authVerificationTokens.id });
 
-    if (dto.purpose === 'EMAIL_VERIFY') {
+    try {
+      await this.emailDelivery.sendVerificationCode({
+        to: normalizedTarget,
+        code,
+        purpose: 'EMAIL_VERIFY',
+        expiresInMinutes: OTP_TTL_MINUTES,
+      });
+    } catch (err) {
+      // Remove undelivered token so no orphaned unemailed OTP remains active
+      if (insertedToken?.id) {
+        await db
+          .delete(authVerificationTokens)
+          .where(eq(authVerificationTokens.id, insertedToken.id))
+          .catch(() => {});
+      }
+      throw err;
+    }
+
+    return {
+      accepted: true,
+      delivered: true,
+      expiresInSeconds: OTP_TTL_MINUTES * 60,
+      message: 'If the target is eligible, a verification code has been issued.',
+      ...(this.isTestEnv() ? { devPreviewCode: code } : {}),
+    };
+  }
+
+  async verifyContact(dto: VerifyContactRequest) {
+    const db = this.dbService.db;
+    const normalizedTarget =
+      dto.purpose === 'EMAIL_VERIFY' ? dto.target.trim().toLowerCase() : dto.target.trim();
+    const now = new Date();
+
+    const outcome = await db.transaction(async (tx) => {
+      const [tokenRow] = await tx
+        .select()
+        .from(authVerificationTokens)
+        .where(
+          and(
+            eq(authVerificationTokens.target, normalizedTarget),
+            eq(authVerificationTokens.purpose, dto.purpose),
+            isNull(authVerificationTokens.consumedAt),
+            isNull(authVerificationTokens.invalidatedAt),
+            gt(authVerificationTokens.expiresAt, now)
+          )
+        )
+        .orderBy(desc(authVerificationTokens.createdAt))
+        .limit(1)
+        .for('update');
+
+      if (!tokenRow) {
+        return { status: 'INVALID' as const };
+      }
+
+      const maxAttempts = tokenRow.maxAttempts ?? OTP_MAX_ATTEMPTS;
+      const currentAttempts = tokenRow.attempts ?? 0;
+      if (currentAttempts >= maxAttempts) {
+        await tx
+          .update(authVerificationTokens)
+          .set({ invalidatedAt: now })
+          .where(eq(authVerificationTokens.id, tokenRow.id));
+        return { status: 'INVALID' as const };
+      }
+
+      const candidateHash = Buffer.from(
+        this.hashVerificationCode(dto.code, normalizedTarget, dto.purpose),
+        'hex'
+      );
+      const storedHash = Buffer.from(tokenRow.tokenHash, 'hex');
+      const isMatch =
+        candidateHash.length === storedHash.length &&
+        timingSafeEqual(candidateHash, storedHash);
+
+      if (!isMatch) {
+        const nextAttempts = currentAttempts + 1;
+        await tx
+          .update(authVerificationTokens)
+          .set({
+            attempts: sql`${authVerificationTokens.attempts} + 1`,
+            ...(nextAttempts >= maxAttempts ? { invalidatedAt: now } : {}),
+          })
+          .where(eq(authVerificationTokens.id, tokenRow.id));
+        return { status: 'INVALID' as const };
+      }
+
+      const [consumed] = await tx
+        .update(authVerificationTokens)
+        .set({ consumedAt: now })
+        .where(
+          and(
+            eq(authVerificationTokens.id, tokenRow.id),
+            isNull(authVerificationTokens.consumedAt),
+            isNull(authVerificationTokens.invalidatedAt)
+          )
+        )
+        .returning({ id: authVerificationTokens.id });
+
+      if (!consumed) {
+        return { status: 'INVALID' as const };
+      }
+
+      if (tokenRow.userId) {
+        await tx
+          .update(users)
+          .set(
+            dto.purpose === 'EMAIL_VERIFY'
+              ? { emailVerifiedAt: now }
+              : { phoneVerifiedAt: now }
+          )
+          .where(eq(users.id, tokenRow.userId));
+      }
+
+      return { status: 'OK' as const, verifiedAt: now };
+    });
+
+    if (outcome.status !== 'OK') {
+      throw new BadRequestException('Verification code is invalid or expired');
+    }
+
+    return {
+      verified: true,
+      purpose: dto.purpose,
+      target: normalizedTarget,
+      verifiedAt: outcome.verifiedAt,
+    };
+  }
+
+  async forgotPassword(dto: ForgotPasswordRequest, ipAddress?: string) {
+    const db = this.dbService.db;
+    const email = dto.email.trim().toLowerCase();
+    const now = new Date();
+    const genericResponse = {
+      accepted: true,
+      message: 'If an account matches this email, password reset instructions have been issued.',
+    };
+
+    const [user] = await db
+      .select({ id: users.id, status: users.status })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
+
+    let devCode: string | undefined;
+    if (user && user.status === 'ACTIVE') {
+      // Enforce 60s per-target cooldown silently to preserve anti-enumeration while stopping spam
+      const retryAfterSeconds = await this.getRecentOtpCooldownSeconds(
+        email,
+        'PASSWORD_RESET',
+        now
+      );
+      if (retryAfterSeconds > 0) {
+        return genericResponse;
+      }
+
+      const code = this.generateSixDigitOtp();
+      devCode = code;
+
+      // Invalidate any prior unconsumed PASSWORD_RESET challenges for this email
+      await db
+        .update(authVerificationTokens)
+        .set({ invalidatedAt: now })
+        .where(
+          and(
+            eq(authVerificationTokens.target, email),
+            eq(authVerificationTokens.purpose, 'PASSWORD_RESET'),
+            isNull(authVerificationTokens.consumedAt),
+            isNull(authVerificationTokens.invalidatedAt)
+          )
+        );
+
+      const [insertedToken] = await db
+        .insert(authVerificationTokens)
+        .values({
+          userId: user.id,
+          target: email,
+          purpose: 'PASSWORD_RESET',
+          tokenHash: this.hashVerificationCode(code, email, 'PASSWORD_RESET'),
+          attempts: 0,
+          maxAttempts: OTP_MAX_ATTEMPTS,
+          channel: 'EMAIL',
+          ipAddress: ipAddress?.slice(0, 64) ?? null,
+          expiresAt: new Date(now.getTime() + OTP_TTL_MINUTES * 60 * 1000),
+        })
+        .returning({ id: authVerificationTokens.id });
+
       try {
         await this.emailDelivery.sendVerificationCode({
-          to: normalizedTarget,
+          to: email,
           code,
-          purpose: 'EMAIL_VERIFY',
-          expiresInMinutes,
+          purpose: 'PASSWORD_RESET',
+          expiresInMinutes: OTP_TTL_MINUTES,
         });
       } catch (err) {
-        // Remove undelivered token so no orphaned unemailed OTP remains active
+        // Delete undelivered challenge so no unemailed reset code remains usable
         if (insertedToken?.id) {
           await db
             .delete(authVerificationTokens)
@@ -270,97 +541,7 @@ export class AuthService {
     }
 
     return {
-      accepted: true,
-      delivered: true,
-      expiresInSeconds: expiresInMinutes * 60,
-      message: 'If the target is eligible, a verification code has been issued.',
-      ...(this.isTestEnv() ? { devPreviewCode: code } : {}),
-    };
-  }
-
-  async verifyContact(dto: VerifyContactRequest) {
-    const db = this.dbService.db;
-    const normalizedTarget =
-      dto.purpose === 'EMAIL_VERIFY' ? dto.target.trim().toLowerCase() : dto.target.trim();
-
-    const [tokenRow] = await db
-      .select()
-      .from(authVerificationTokens)
-      .where(
-        and(
-          eq(authVerificationTokens.target, normalizedTarget),
-          eq(authVerificationTokens.purpose, dto.purpose),
-          isNull(authVerificationTokens.consumedAt),
-          gt(authVerificationTokens.expiresAt, new Date())
-        )
-      )
-      .orderBy(desc(authVerificationTokens.createdAt))
-      .limit(1);
-
-    if (!tokenRow) {
-      throw new BadRequestException('Verification code is invalid or expired');
-    }
-
-    const candidateHash = Buffer.from(this.hashVerificationCode(dto.code), 'hex');
-    const storedHash = Buffer.from(tokenRow.tokenHash, 'hex');
-    const isMatch =
-      candidateHash.length === storedHash.length &&
-      timingSafeEqual(candidateHash, storedHash);
-
-    if (!isMatch) {
-      throw new BadRequestException('Verification code is invalid or expired');
-    }
-
-    const now = new Date();
-    await db
-      .update(authVerificationTokens)
-      .set({ consumedAt: now })
-      .where(eq(authVerificationTokens.id, tokenRow.id));
-
-    if (tokenRow.userId) {
-      await db
-        .update(users)
-        .set(
-          dto.purpose === 'EMAIL_VERIFY'
-            ? { emailVerifiedAt: now }
-            : { phoneVerifiedAt: now }
-        )
-        .where(eq(users.id, tokenRow.userId));
-    }
-
-    return {
-      verified: true,
-      purpose: dto.purpose,
-      target: normalizedTarget,
-      verifiedAt: now,
-    };
-  }
-
-  async forgotPassword(dto: ForgotPasswordRequest) {
-    const db = this.dbService.db;
-    const email = dto.email.trim().toLowerCase();
-    const [user] = await db
-      .select({ id: users.id, status: users.status })
-      .from(users)
-      .where(eq(users.email, email))
-      .limit(1);
-
-    let devCode: string | undefined;
-    if (user && user.status === 'ACTIVE') {
-      const code = String(randomInt(100000, 999999));
-      devCode = code;
-      await db.insert(authVerificationTokens).values({
-        userId: user.id,
-        target: email,
-        purpose: 'PASSWORD_RESET',
-        tokenHash: this.hashVerificationCode(code),
-        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
-      });
-    }
-
-    return {
-      accepted: true,
-      message: 'If an account matches this email, password reset instructions have been issued.',
+      ...genericResponse,
       ...(this.isTestEnv() && devCode ? { devPreviewCode: devCode } : {}),
     };
   }
@@ -368,43 +549,76 @@ export class AuthService {
   async resetPassword(dto: ResetPasswordRequest) {
     const db = this.dbService.db;
     const email = dto.email.trim().toLowerCase();
-
-    const [tokenRow] = await db
-      .select()
-      .from(authVerificationTokens)
-      .where(
-        and(
-          eq(authVerificationTokens.target, email),
-          eq(authVerificationTokens.purpose, 'PASSWORD_RESET'),
-          isNull(authVerificationTokens.consumedAt),
-          gt(authVerificationTokens.expiresAt, new Date())
-        )
-      )
-      .orderBy(desc(authVerificationTokens.createdAt))
-      .limit(1);
-
-    if (!tokenRow || !tokenRow.userId) {
-      throw new BadRequestException('Reset code is invalid or expired');
-    }
-
-    const candidateHash = Buffer.from(this.hashVerificationCode(dto.code), 'hex');
-    const storedHash = Buffer.from(tokenRow.tokenHash, 'hex');
-    const isMatch =
-      candidateHash.length === storedHash.length &&
-      timingSafeEqual(candidateHash, storedHash);
-
-    if (!isMatch) {
-      throw new BadRequestException('Reset code is invalid or expired');
-    }
-
     const now = new Date();
     const passwordHash = await CryptoUtil.hashPassword(dto.newPassword);
 
-    await db.transaction(async (tx) => {
-      await tx
+    const outcome = await db.transaction(async (tx) => {
+      const [tokenRow] = await tx
+        .select()
+        .from(authVerificationTokens)
+        .where(
+          and(
+            eq(authVerificationTokens.target, email),
+            eq(authVerificationTokens.purpose, 'PASSWORD_RESET'),
+            isNull(authVerificationTokens.consumedAt),
+            isNull(authVerificationTokens.invalidatedAt),
+            gt(authVerificationTokens.expiresAt, now)
+          )
+        )
+        .orderBy(desc(authVerificationTokens.createdAt))
+        .limit(1)
+        .for('update');
+
+      if (!tokenRow || !tokenRow.userId) {
+        return { status: 'INVALID' as const };
+      }
+
+      const maxAttempts = tokenRow.maxAttempts ?? OTP_MAX_ATTEMPTS;
+      const currentAttempts = tokenRow.attempts ?? 0;
+      if (currentAttempts >= maxAttempts) {
+        await tx
+          .update(authVerificationTokens)
+          .set({ invalidatedAt: now })
+          .where(eq(authVerificationTokens.id, tokenRow.id));
+        return { status: 'INVALID' as const };
+      }
+
+      const candidateHash = Buffer.from(
+        this.hashVerificationCode(dto.code, email, 'PASSWORD_RESET'),
+        'hex'
+      );
+      const storedHash = Buffer.from(tokenRow.tokenHash, 'hex');
+      const isMatch =
+        candidateHash.length === storedHash.length &&
+        timingSafeEqual(candidateHash, storedHash);
+
+      if (!isMatch) {
+        const nextAttempts = currentAttempts + 1;
+        await tx
+          .update(authVerificationTokens)
+          .set({
+            attempts: sql`${authVerificationTokens.attempts} + 1`,
+            ...(nextAttempts >= maxAttempts ? { invalidatedAt: now } : {}),
+          })
+          .where(eq(authVerificationTokens.id, tokenRow.id));
+        return { status: 'INVALID' as const };
+      }
+
+      const [consumed] = await tx
         .update(authVerificationTokens)
         .set({ consumedAt: now })
-        .where(eq(authVerificationTokens.id, tokenRow.id));
+        .where(
+          and(
+            eq(authVerificationTokens.id, tokenRow.id),
+            isNull(authVerificationTokens.consumedAt),
+            isNull(authVerificationTokens.invalidatedAt)
+          )
+        )
+        .returning({ id: authVerificationTokens.id });
+
+      if (!consumed) {
+        return { status: 'INVALID' as const };
+      }
 
       await tx
         .update(users)
@@ -413,8 +627,14 @@ export class AuthService {
           failedLoginAttempts: 0,
           lockedUntil: null,
         })
-        .where(eq(users.id, tokenRow.userId!));
+        .where(eq(users.id, tokenRow.userId));
+
+      return { status: 'OK' as const };
     });
+
+    if (outcome.status !== 'OK') {
+      throw new BadRequestException('Reset code is invalid or expired');
+    }
 
     return {
       reset: true,

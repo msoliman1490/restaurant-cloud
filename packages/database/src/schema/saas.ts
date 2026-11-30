@@ -57,12 +57,18 @@ export const authVerificationTokens = pgTable(
     target: varchar('target', { length: 255 }).notNull(), // email or phone
     purpose: varchar('purpose', { length: 40 }).notNull(), // EMAIL_VERIFY | PHONE_VERIFY | PASSWORD_RESET
     tokenHash: varchar('token_hash', { length: 128 }).notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(5),
+    invalidatedAt: timestamp('invalidated_at', { withTimezone: true }),
+    channel: varchar('channel', { length: 20 }), // EMAIL | SMS | WHATSAPP
+    ipAddress: varchar('ip_address', { length: 64 }),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     consumedAt: timestamp('consumed_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index('idx_auth_verif_target_purpose').on(table.target, table.purpose),
+    index('idx_auth_verif_target_purpose_created').on(table.target, table.purpose, table.createdAt),
     index('idx_auth_verif_token_hash').on(table.tokenHash),
   ],
 );

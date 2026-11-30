@@ -199,7 +199,7 @@ export class AuthService {
   }
 
   private isTestEnv(): boolean {
-    return process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    return process.env.ALLOW_DEV_OTP_PREVIEW === 'true';
   }
 
   async requestVerification(dto: RequestVerificationRequest) {

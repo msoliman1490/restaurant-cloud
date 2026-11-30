@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { apiClient, generateIdempotencyKey } from '../src/api/client';
+import { ApiError, apiClient, generateIdempotencyKey } from '../src/api/client';
 import { checkPermission } from '../src/context/AuthContext';
 import { NAVIGATION_GROUPS, canAccessNavItem, findNavItem } from '../src/config/navigation';
 
@@ -132,5 +132,122 @@ describe('Phase 7 — Frontend API Client, RBAC & Navigation Alignment', () => {
     // Ensure every group has unique item IDs
     const allIds = NAVIGATION_GROUPS.flatMap((g) => g.items.map((i) => i.id));
     expect(new Set(allIds).size).toBe(allIds.length);
+  });
+
+  it('5. Phase 11 OTP & ApiClient: parses valid /auth/request-verification response cleanly', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            accepted: true,
+            delivered: true,
+            expiresInSeconds: 900,
+            message: 'If the target is eligible, a verification code has been issued.',
+          },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const res = await apiClient.post<{ accepted: boolean; delivered: boolean; devPreviewCode?: string }>(
+      '/auth/request-verification',
+      { target: 'owner@example.com', purpose: 'EMAIL_VERIFY' }
+    );
+    expect(res.accepted).toBe(true);
+    expect(res.delivered).toBe(true);
+    expect(res.devPreviewCode).toBeUndefined();
+  });
+
+  it('6. Phase 11 OTP & ApiClient: handles HTML SPA fallback, empty/malformed responses, provider 503, 429 Retry-After, and timeout', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 6A. HTML SPA fallback (200 OK text/html) -> actionable UNEXPECTED_HTML_RESPONSE
+    fetchMock.mockResolvedValueOnce(
+      new Response('<!doctype html><html><body>SPA</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })
+    );
+    try {
+      await apiClient.post('/auth/request-verification', { target: 'a@b.com', purpose: 'EMAIL_VERIFY' });
+      expect.unreachable('Expected ApiError on HTML fallback');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).errorCode).toBe('UNEXPECTED_HTML_RESPONSE');
+      expect((err as ApiError).message).toContain('HTML');
+    }
+
+    // 6B. Empty non-JSON 200 response -> INVALID_SERVER_RESPONSE with status code
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 200 }));
+    try {
+      await apiClient.post('/auth/request-verification', { target: 'a@b.com', purpose: 'EMAIL_VERIFY' });
+      expect.unreachable('Expected ApiError on empty body');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).errorCode).toBe('INVALID_SERVER_RESPONSE');
+      expect((err as ApiError).message).toContain('200');
+    }
+
+    // 6C. Email provider failure (503 JSON) -> truthful Arabic message preserved
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: false,
+          error: {
+            statusCode: 503,
+            code: 'EMAIL_DELIVERY_FAILED',
+            message: 'تعذر إرسال رمز التحقق عبر مزود البريد الإلكتروني حالياً. يرجى المحاولة مرة أخرى بعد قليل.',
+          },
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    try {
+      await apiClient.post('/auth/request-verification', { target: 'a@b.com', purpose: 'EMAIL_VERIFY' });
+      expect.unreachable('Expected ApiError on 503');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).statusCode).toBe(503);
+      expect((err as ApiError).errorCode).toBe('EMAIL_DELIVERY_FAILED');
+      expect((err as ApiError).message).toContain('مزود البريد الإلكتروني');
+    }
+
+    // 6D. Rate limit (429 with Retry-After header, both JSON and plain text)
+    fetchMock.mockResolvedValueOnce(
+      new Response('Too Many Requests', {
+        status: 429,
+        headers: { 'Content-Type': 'text/plain', 'Retry-After': '45' },
+      })
+    );
+    try {
+      await apiClient.post('/auth/request-verification', { target: 'a@b.com', purpose: 'EMAIL_VERIFY' });
+      expect.unreachable('Expected ApiError on 429');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).statusCode).toBe(429);
+      expect((err as ApiError).errorCode).toBe('RATE_LIMITED');
+      expect((err as ApiError).retryAfterSeconds).toBe(45);
+      expect((err as ApiError).message).toContain('45');
+    }
+
+    // 6E. Timeout (AbortError) -> 504 Arabic timeout message
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    fetchMock.mockRejectedValueOnce(abortErr);
+    try {
+      await apiClient.post('/auth/request-verification', { target: 'a@b.com', purpose: 'EMAIL_VERIFY' });
+      expect.unreachable('Expected ApiError on timeout');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).statusCode).toBe(504);
+      expect((err as ApiError).message).toContain('انتهت مهلة الاتصال');
+    }
+
+    // Ensure diagnostic log never leaks email addresses or secrets
+    const loggedText = JSON.stringify(consoleErrSpy.mock.calls);
+    expect(loggedText).not.toContain('a@b.com');
   });
 });

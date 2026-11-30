@@ -15,7 +15,7 @@ import {
   Sparkles,
   UserPlus,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { ApiError, apiClient } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 
 interface PublicPlan {
@@ -109,6 +109,17 @@ export const RegisterTenantView: React.FC<RegisterTenantViewProps> = ({
   const [otpCode, setOtpCode] = useState('');
   const [otpVerified, setOtpVerified] = useState(false);
   const [otpMessage, setOtpMessage] = useState<string | null>(null);
+  const [isRequestingOtp, setIsRequestingOtp] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [resendCooldownSec, setResendCooldownSec] = useState(0);
+
+  useEffect(() => {
+    if (resendCooldownSec <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldownSec((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldownSec]);
 
   // Step 7 & 8 result
   const [provisionedResult, setProvisionedResult] = useState<{
@@ -181,36 +192,120 @@ export const RegisterTenantView: React.FC<RegisterTenantViewProps> = ({
   };
 
   const handleRequestOtp = async () => {
+    if (isRequestingOtp || resendCooldownSec > 0) return;
+    const normalizedEmail = adminEmail.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setError(
+        isEn
+          ? 'Please enter a valid email address before requesting a verification code.'
+          : 'يرجى إدخال بريد إلكتروني صحيح قبل طلب رمز التحقق.'
+      );
+      return;
+    }
+
     setError(null);
     setOtpMessage(null);
+    setIsRequestingOtp(true);
     try {
-      await apiClient.post('/auth/request-verification', {
-        target: adminEmail.trim().toLowerCase(),
+      const result = await apiClient.post<{
+        accepted?: boolean;
+        delivered?: boolean;
+        message?: string;
+      }>('/auth/request-verification', {
+        target: normalizedEmail,
         purpose: 'EMAIL_VERIFY',
       });
+
+      if (!result || result.accepted !== true) {
+        setError(
+          isEn
+            ? 'Unexpected response from the verification server. Please try again.'
+            : 'استجابة غير متوقعة من خادم التحقق. يرجى إعادة المحاولة.'
+        );
+        return;
+      }
+
       setOtpRequested(true);
+      setResendCooldownSec(60);
       setOtpMessage(
         isEn
-          ? 'Verification code sent to your email.'
-          : 'تم إرسال رمز التحقق إلى بريدك الإلكتروني.'
+          ? 'Verification code sent to your email. Please check your inbox.'
+          : 'تم إرسال رمز التحقق إلى بريدك الإلكتروني. يرجى مراجعة صندوق الوارد.'
       );
     } catch (err: unknown) {
-      setError((err as Error)?.message || 'Failed to send code');
+      if (err instanceof ApiError) {
+        if (err.statusCode === 429) {
+          const waitSec = err.retryAfterSeconds ?? 60;
+          setResendCooldownSec(waitSec);
+          setError(
+            isEn
+              ? `Too many requests. Please wait ${waitSec} seconds before retrying.`
+              : `تم تجاوز الحد المسموح من المحاولات. يرجى الانتظار ${waitSec} ثانية ثم إعادة المحاولة.`
+          );
+        } else if (err.statusCode === 503) {
+          setError(
+            err.message ||
+              (isEn
+                ? 'Email delivery service is currently unavailable. Please try again later.'
+                : 'تعذر إرسال رمز التحقق عبر مزود البريد الإلكتروني حالياً. يرجى المحاولة مرة أخرى لاحقاً.')
+          );
+        } else if (err.statusCode === 504) {
+          setError(
+            isEn
+              ? 'Request timed out while contacting the server. Please retry safely.'
+              : 'انتهت مهلة الاتصال بالخادم. يرجى إعادة المحاولة بأمان.'
+          );
+        } else {
+          setError(
+            err.message ||
+              (isEn ? 'Failed to send verification code.' : 'تعذر إرسال رمز التحقق.')
+          );
+        }
+      } else {
+        setError(
+          (err as Error)?.message ||
+            (isEn ? 'Failed to send verification code.' : 'تعذر إرسال رمز التحقق.')
+        );
+      }
+    } finally {
+      setIsRequestingOtp(false);
     }
   };
 
   const handleVerifyOtp = async () => {
+    if (isVerifyingOtp) return;
+    const trimmedCode = otpCode.trim();
+    if (trimmedCode.length < 6) {
+      setError(
+        isEn
+          ? 'Please enter the 6-digit verification code.'
+          : 'يرجى إدخال رمز التحقق المكون من 6 أرقام.'
+      );
+      return;
+    }
+
     setError(null);
+    setIsVerifyingOtp(true);
     try {
-      await apiClient.post('/auth/verify-contact', {
+      const result = await apiClient.post<{ verified?: boolean }>('/auth/verify-contact', {
         target: adminEmail.trim().toLowerCase(),
         purpose: 'EMAIL_VERIFY',
-        code: otpCode.trim(),
+        code: trimmedCode,
       });
+      if (!result || result.verified !== true) {
+        setError(
+          isEn
+            ? 'Unexpected verification response from server. Please try again.'
+            : 'استجابة غير متوقعة من خادم التحقق. يرجى إعادة المحاولة.'
+        );
+        return;
+      }
       setOtpVerified(true);
       setOtpMessage(isEn ? 'Email verified!' : 'تم توثيق البريد الإلكتروني بنجاح!');
     } catch (err: unknown) {
-      setError((err as Error)?.message || (isEn ? 'Invalid code' : 'رمز التحقق غير صحيح'));
+      setError((err as Error)?.message || (isEn ? 'Invalid or expired code' : 'رمز التحقق غير صحيح أو منتهي الصلاحية'));
+    } finally {
+      setIsVerifyingOtp(false);
     }
   };
 
@@ -741,9 +836,25 @@ export const RegisterTenantView: React.FC<RegisterTenantViewProps> = ({
                 <button
                   type="button"
                   onClick={handleRequestOtp}
-                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-800 cursor-pointer"
+                  disabled={isRequestingOtp || resendCooldownSec > 0 || otpVerified}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-semibold text-slate-800 cursor-pointer"
                 >
-                  {isEn ? 'Send Verification Code' : 'إرسال رمز التحقق'}
+                  {isRequestingOtp && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {isRequestingOtp
+                    ? isEn
+                      ? 'Sending...'
+                      : 'جاري الإرسال...'
+                    : resendCooldownSec > 0
+                    ? isEn
+                      ? `Resend in ${resendCooldownSec}s`
+                      : `إعادة الإرسال خلال ${resendCooldownSec} ث`
+                    : otpRequested
+                    ? isEn
+                      ? 'Resend Verification Code'
+                      : 'إعادة إرسال رمز التحقق'
+                    : isEn
+                    ? 'Send Verification Code'
+                    : 'إرسال رمز التحقق'}
                 </button>
                 {otpRequested && !otpVerified && (
                   <>
@@ -753,14 +864,24 @@ export const RegisterTenantView: React.FC<RegisterTenantViewProps> = ({
                       onChange={(e) => setOtpCode(e.target.value)}
                       placeholder="123456"
                       dir="ltr"
+                      maxLength={8}
+                      disabled={isVerifyingOtp}
                       className="px-3 py-2 rounded-xl border border-slate-200 text-xs w-32"
                     />
                     <button
                       type="button"
                       onClick={handleVerifyOtp}
-                      className="px-4 py-2 rounded-xl bg-[#0D6E4F] text-white text-xs font-semibold cursor-pointer"
+                      disabled={isVerifyingOtp || otpCode.trim().length < 6}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0D6E4F] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer"
                     >
-                      {isEn ? 'Verify' : 'تحقق'}
+                      {isVerifyingOtp && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {isVerifyingOtp
+                        ? isEn
+                          ? 'Verifying...'
+                          : 'جاري التحقق...'
+                        : isEn
+                        ? 'Verify'
+                        : 'تحقق'}
                     </button>
                   </>
                 )}

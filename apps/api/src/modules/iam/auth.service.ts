@@ -5,11 +5,13 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { createHash, randomInt, timingSafeEqual } from 'crypto';
 import { DatabaseService } from '../../database/database.service';
 import { AuditService } from '../audit/audit.service';
 import { CryptoUtil } from './crypto.util';
+import { EmailDeliveryService } from './email-delivery.service';
 import { invalidateTenantCache } from '../../common/guards/tenant-context.guard';
 import {
   users,
@@ -42,10 +44,15 @@ import { eq, and, or, isNull, desc, gt, inArray, sql } from 'drizzle-orm';
 
 @Injectable()
 export class AuthService {
+  private readonly emailDelivery: EmailDeliveryService;
+
   constructor(
     private readonly dbService: DatabaseService,
-    private readonly auditService: AuditService
-  ) {}
+    private readonly auditService: AuditService,
+    @Optional() emailDelivery?: EmailDeliveryService
+  ) {
+    this.emailDelivery = emailDelivery ?? new EmailDeliveryService();
+  }
 
   async login(dto: LoginRequest) {
     const db = this.dbService.db;
@@ -199,16 +206,27 @@ export class AuthService {
   }
 
   private isTestEnv(): boolean {
-    return process.env.ALLOW_DEV_OTP_PREVIEW === 'true';
+    const env = (process.env.NODE_ENV || '').toLowerCase();
+    const isNonProdEnv = env === 'test' || env === 'development' || Boolean(process.env.VITEST);
+    return isNonProdEnv && process.env.ALLOW_DEV_OTP_PREVIEW === 'true';
   }
 
   async requestVerification(dto: RequestVerificationRequest) {
     const db = this.dbService.db;
     const normalizedTarget =
       dto.purpose === 'EMAIL_VERIFY' ? dto.target.trim().toLowerCase() : dto.target.trim();
+
+    if (
+      dto.purpose === 'EMAIL_VERIFY' &&
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedTarget)
+    ) {
+      throw new BadRequestException('يرجى إدخال عنوان بريد إلكتروني صحيح.');
+    }
+
     const code = String(randomInt(100000, 999999));
     const tokenHash = this.hashVerificationCode(code);
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+    const expiresInMinutes = 15;
+    const expiresAt = new Date(Date.now() + expiresInMinutes * 60 * 1000);
 
     const [matchingUser] = await db
       .select({ id: users.id })
@@ -220,16 +238,41 @@ export class AuthService {
       )
       .limit(1);
 
-    await db.insert(authVerificationTokens).values({
-      userId: matchingUser?.id ?? null,
-      target: normalizedTarget,
-      purpose: dto.purpose,
-      tokenHash,
-      expiresAt,
-    });
+    const [insertedToken] = await db
+      .insert(authVerificationTokens)
+      .values({
+        userId: matchingUser?.id ?? null,
+        target: normalizedTarget,
+        purpose: dto.purpose,
+        tokenHash,
+        expiresAt,
+      })
+      .returning({ id: authVerificationTokens.id });
+
+    if (dto.purpose === 'EMAIL_VERIFY') {
+      try {
+        await this.emailDelivery.sendVerificationCode({
+          to: normalizedTarget,
+          code,
+          purpose: 'EMAIL_VERIFY',
+          expiresInMinutes,
+        });
+      } catch (err) {
+        // Remove undelivered token so no orphaned unemailed OTP remains active
+        if (insertedToken?.id) {
+          await db
+            .delete(authVerificationTokens)
+            .where(eq(authVerificationTokens.id, insertedToken.id))
+            .catch(() => {});
+        }
+        throw err;
+      }
+    }
 
     return {
       accepted: true,
+      delivered: true,
+      expiresInSeconds: expiresInMinutes * 60,
       message: 'If the target is eligible, a verification code has been issued.',
       ...(this.isTestEnv() ? { devPreviewCode: code } : {}),
     };

@@ -3,7 +3,9 @@ export class ApiError extends Error {
   constructor(
     public readonly statusCode: number,
     message: string,
-    public readonly details?: unknown
+    public readonly details?: unknown,
+    public readonly errorCode?: string,
+    public readonly retryAfterSeconds?: number
   ) {
     super(message);
     this.name = 'ApiError';
@@ -145,35 +147,79 @@ class ApiClient {
         return undefined as T;
       }
 
-      // Parse JSON body
+      const retryAfterHeader = response.headers.get('retry-after');
+      const parsedRetryAfter = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : NaN;
+      const retryAfterSeconds =
+        Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0 ? parsedRetryAfter : undefined;
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+      // Parse JSON body safely (handles empty bodies, HTML SPA fallbacks, and non-JSON proxy errors)
       let json: any;
+      const rawText = await response.text();
       try {
-        json = await response.json();
+        if (!rawText || !rawText.trim()) {
+          throw new SyntaxError('Empty response body');
+        }
+        json = JSON.parse(rawText);
       } catch {
-        let fallbackMessage = 'استجابة غير صالحة من الخادم';
-        if (
+        // Log non-sensitive diagnostic info only (never log tokens, emails, or OTP payloads)
+        console.error('[ApiClient] Non-JSON response received', {
+          endpoint: cleanEndpoint,
+          status: response.status,
+          contentType: contentType || 'unknown',
+        });
+
+        let fallbackMessage = `استجابة غير صالحة من الخادم (رمز ${response.status}). يرجى إعادة المحاولة.`;
+        let errorCode = 'INVALID_SERVER_RESPONSE';
+
+        if (response.status === 429) {
+          errorCode = 'RATE_LIMITED';
+          fallbackMessage = retryAfterSeconds
+            ? `تم تجاوز الحد المسموح من المحاولات. يرجى الانتظار ${retryAfterSeconds} ثانية ثم إعادة المحاولة.`
+            : 'تم تجاوز الحد المسموح من المحاولات. يرجى الانتظار قليلاً ثم إعادة المحاولة.';
+        } else if (
           response.status === 500 ||
           response.status === 502 ||
           response.status === 503 ||
           response.status === 504
         ) {
+          errorCode = 'BACKEND_UNAVAILABLE';
           fallbackMessage = `خادم API غير متاح أو تعذر الاتصال به (${response.status}). يرجى التحقق من تشغيل خدمة الـ Backend وقاعدة البيانات.`;
         } else if (response.status === 404) {
+          errorCode = 'ENDPOINT_NOT_FOUND';
           fallbackMessage = `نقطة النهاية المطلوبة غير متوفرة على الخادم (${cleanEndpoint}).`;
+        } else if (contentType.includes('text/html') || rawText.trim().startsWith('<!')) {
+          errorCode = 'UNEXPECTED_HTML_RESPONSE';
+          fallbackMessage = `تعذر الوصول إلى خدمة الـ API (تم استلام صفحة HTML بدلاً من استجابة JSON، رمز ${response.status}). يرجى التحقق من إعداد توجيه /api/v1.`;
         }
-        throw new ApiError(response.status, fallbackMessage);
+
+        throw new ApiError(response.status, fallbackMessage, undefined, errorCode, retryAfterSeconds);
       }
 
-      if (!response.ok || json.success === false) {
+      if (!response.ok || json === null || typeof json !== 'object' || json.success === false) {
+        if (response.status === 429) {
+          const rateMsg = retryAfterSeconds
+            ? `تم تجاوز الحد المسموح من المحاولات. يرجى الانتظار ${retryAfterSeconds} ثانية ثم إعادة المحاولة.`
+            : 'تم تجاوز الحد المسموح من المحاولات. يرجى الانتظار قليلاً ثم إعادة المحاولة.';
+          throw new ApiError(429, rateMsg, json, 'RATE_LIMITED', retryAfterSeconds);
+        }
+
+        const errorCode =
+          typeof json?.error === 'object' && typeof json?.error?.code === 'string'
+            ? json.error.code
+            : typeof json?.error === 'string'
+            ? json.error
+            : undefined;
+
         let errorMsg =
-          json.message ||
-          (typeof json.error === 'object' && json.error?.message
+          json?.message ||
+          (typeof json?.error === 'object' && json?.error?.message
             ? (Array.isArray(json.error.message) ? json.error.message.join('، ') : json.error.message)
-            : typeof json.error === 'string'
+            : typeof json?.error === 'string'
             ? json.error
             : `خطأ من الخادم (${response.status})`);
 
-        if (json.error?.details && Array.isArray(json.error.details) && json.error.details.length > 0) {
+        if (json?.error?.details && Array.isArray(json.error.details) && json.error.details.length > 0) {
           const detailMsgs = json.error.details
             .map((d: any) => (d.path ? `${d.path}: ${d.message}` : d.message))
             .join('، ');
@@ -182,7 +228,7 @@ class ApiClient {
           }
         }
 
-        throw new ApiError(response.status, errorMsg, json);
+        throw new ApiError(response.status, errorMsg, json, errorCode, retryAfterSeconds);
       }
 
       // Only unwrap standard { success: true, data } envelopes so non-enveloped paginated responses

@@ -32,6 +32,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     let errorCode = 'INTERNAL_SERVER_ERROR';
     let message: string | string[] = 'An unexpected internal error occurred';
     let details: unknown = undefined;
+    let retryAfter: number | undefined = undefined;
 
     const isZod =
       exception instanceof ZodError ||
@@ -47,7 +48,14 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       } else if (typeof res === 'object' && res !== null) {
         const resObj = res as Record<string, unknown>;
         message = (resObj.message as string | string[]) || exception.message;
-        errorCode = (resObj.error as string) || exception.name;
+        errorCode =
+          (resObj.errorCode as string) ||
+          (resObj.code as string) ||
+          (resObj.error as string) ||
+          exception.name;
+        if (typeof resObj.retryAfter === 'number') {
+          retryAfter = resObj.retryAfter;
+        }
       }
     } else if (isZod) {
       const zodErr = exception as ZodError;
@@ -90,6 +98,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         statusCode: status,
         code: errorCode,
         message,
+        ...(retryAfter !== undefined ? { retryAfter } : {}),
         details,
         path: request.url,
         timestamp: new Date().toISOString(),

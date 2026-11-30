@@ -4,23 +4,47 @@ import {
   ExecutionContext,
   HttpException,
   HttpStatus,
+  ServiceUnavailableException,
+  Logger,
+  Optional,
 } from '@nestjs/common';
-
-const WINDOW_MS = 60_000;
-const DEFAULT_LIMIT = 120;
-const LOGIN_LIMIT = 15;
-const MAX_BUCKETS = 10_000;
+import { CryptoUtil } from '../../modules/iam/crypto.util';
+import {
+  InMemoryRateLimitStore,
+  RateLimitConsumeResult,
+  RateLimitStore,
+} from '../rate-limit/rate-limit.store';
+import {
+  extractTrustedClientIp,
+  hashRateLimitIdentifier,
+  resolveRateLimitPolicy,
+} from '../rate-limit/rate-limit.policy';
 
 /**
- * Zero-dependency sliding-window rate limiter guard.
- * Enforces 120 req/min per IP/route and a stricter 15 req/min on /auth/login.
+ * Centralized Server-Side API Rate Limiting Guard.
+ * Enforces risk-based policies (LOGIN, OTP, PASSWORD_RESET, ONBOARDING, EXPENSIVE, UPLOAD, WEBHOOK, GENERAL)
+ * using atomic store operations, dual IP + Account keys on auth endpoints, and tenant/user keys on
+ * authenticated endpoints to prevent IP-rotation and key-manipulation bypasses.
  */
 @Injectable()
 export class RateLimitGuard implements CanActivate {
-  private readonly hits = new Map<string, number[]>();
+  private readonly logger = new Logger(RateLimitGuard.name);
+  private readonly store: RateLimitStore;
 
-  canActivate(context: ExecutionContext): boolean {
-    if (process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)) {
+  constructor(@Optional() store?: RateLimitStore) {
+    this.store = store ?? new InMemoryRateLimitStore();
+    if (process.env.RATE_LIMIT_MULTI_INSTANCE === 'true' && !this.store.isDistributed) {
+      this.logger.warn(
+        'RATE_LIMIT_MULTI_INSTANCE=true is set, but RateLimitGuard is using single-instance InMemoryRateLimitStore. Provision a distributed Redis store before running multiple API instances.'
+      );
+    }
+  }
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    if (
+      (process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)) &&
+      process.env.ENABLE_RATE_LIMIT_IN_TEST !== 'true'
+    ) {
       return true;
     }
 
@@ -38,71 +62,145 @@ export class RateLimitGuard implements CanActivate {
       (typeof request.url === 'string' ? request.url.split('?')[0] : '') ||
       'unknown';
 
-    const ip = this.extractClientIp(request);
-    const key = `${ip}:${rawUrl}`;
-    const isSensitiveRoute =
-      rawUrl.includes('/auth/login') ||
-      rawUrl.includes('/auth/forgot-password') ||
-      rawUrl.includes('/auth/reset-password') ||
-      rawUrl.includes('/auth/request-verification') ||
-      rawUrl.includes('/auth/verify-contact') ||
-      rawUrl.includes('/tenants/onboard');
-    const limit = isSensitiveRoute ? LOGIN_LIMIT : DEFAULT_LIMIT;
-    const now = Date.now();
-    const windowStart = now - WINDOW_MS;
-
-    if (this.hits.size >= MAX_BUCKETS) {
-      this.pruneStaleBuckets(windowStart);
+    // Health probes must remain reachable for orchestrator liveness/readiness checks
+    if (
+      rawUrl === '/health' ||
+      rawUrl.startsWith('/health/') ||
+      rawUrl === '/api/v1/health' ||
+      rawUrl.startsWith('/api/v1/health/')
+    ) {
+      return true;
     }
 
-    const timestamps = this.hits.get(key) ?? [];
-    const recent = timestamps.filter((ts) => ts > windowStart);
+    const policy = resolveRateLimitPolicy(rawUrl);
 
-    if (recent.length >= limit) {
-      const oldest = recent[0] ?? now;
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + WINDOW_MS - now) / 1000));
-      if (typeof reply?.header === 'function') {
-        reply.header('Retry-After', String(retryAfterSec));
-        reply.header('X-RateLimit-Limit', String(limit));
-        reply.header('X-RateLimit-Remaining', '0');
+    // Block multi-instance mode on sensitive routes if no distributed store is configured
+    if (
+      process.env.RATE_LIMIT_MULTI_INSTANCE === 'true' &&
+      !this.store.isDistributed &&
+      policy.failClosedOnStoreError
+    ) {
+      throw new ServiceUnavailableException({
+        error: 'RATE_LIMIT_STORE_UNAVAILABLE',
+        code: 'RATE_LIMIT_STORE_UNAVAILABLE',
+        message: 'Distributed rate-limit store is required for multi-instance deployment.',
+      });
+    }
+
+    const clientIp = extractTrustedClientIp(request);
+    const keys = this.buildRateLimitKeys(request, clientIp, policy.category, policy.enforceAccountBucket);
+
+    let strictestResult: RateLimitConsumeResult | null = null;
+    try {
+      for (const key of keys) {
+        const result = await this.store.consume(key, policy.limit, policy.windowMs);
+        if (!strictestResult || result.remaining < strictestResult.remaining) {
+          strictestResult = result;
+        }
+        if (!result.allowed) {
+          this.setRateLimitHeaders(reply, result);
+          throw new HttpException(
+            {
+              statusCode: HttpStatus.TOO_MANY_REQUESTS,
+              error: 'RATE_LIMIT_EXCEEDED',
+              errorCode: 'RATE_LIMIT_EXCEEDED',
+              message: 'Too many requests. Please try again later.',
+              retryAfter: result.retryAfterSeconds,
+            },
+            HttpStatus.TOO_MANY_REQUESTS
+          );
+        }
       }
-      this.hits.set(key, recent);
-      throw new HttpException(
-        'Too many requests. Please try again later.',
-        HttpStatus.TOO_MANY_REQUESTS,
+    } catch (err) {
+      if (err instanceof HttpException) {
+        throw err;
+      }
+      this.logger.error(
+        `Rate limit store failure for category=${policy.category}: ${(err as Error)?.message || 'unknown'}`
       );
+      if (policy.failClosedOnStoreError) {
+        throw new ServiceUnavailableException({
+          error: 'RATE_LIMIT_STORE_UNAVAILABLE',
+          code: 'RATE_LIMIT_STORE_UNAVAILABLE',
+          message: 'Service temporarily unavailable. Please try again later.',
+        });
+      }
+      return true;
     }
 
-    recent.push(now);
-    this.hits.set(key, recent);
-
-    if (typeof reply?.header === 'function') {
-      reply.header('X-RateLimit-Limit', String(limit));
-      reply.header('X-RateLimit-Remaining', String(Math.max(0, limit - recent.length)));
+    if (strictestResult) {
+      this.setRateLimitHeaders(reply, strictestResult);
     }
 
     return true;
   }
 
-  private extractClientIp(request: any): string {
-    if (typeof request.ip === 'string' && request.ip.length > 0) {
-      return request.ip;
+  private buildRateLimitKeys(
+    request: any,
+    clientIp: string,
+    category: string,
+    enforceAccountBucket: boolean
+  ): string[] {
+    const keys: string[] = [];
+
+    // Prefer verified authenticated identity (Tenant + User) over raw IP to prevent header-spoofing bypasses
+    const authIdentity = this.resolveAuthenticatedIdentity(request);
+    if (authIdentity && !enforceAccountBucket) {
+      keys.push(`auth:${authIdentity.tenantId}:${authIdentity.userId}:${category}`);
+      return keys;
     }
-    const forwarded = request.headers?.['x-forwarded-for'];
-    if (typeof forwarded === 'string' && forwarded.length > 0) {
-      return forwarded.split(',')[0]?.trim() || 'unknown';
+
+    keys.push(`ip:${clientIp}:${category}`);
+
+    // Dual-key protection on sensitive auth routes: also bound by hashed account identifier
+    if (enforceAccountBucket) {
+      const rawIdentifier =
+        typeof request.body?.email === 'string' && request.body.email.trim().length > 0
+          ? request.body.email
+          : typeof request.body?.target === 'string' && request.body.target.trim().length > 0
+            ? request.body.target
+            : null;
+      if (rawIdentifier) {
+        keys.push(`acct:${hashRateLimitIdentifier(rawIdentifier)}:${category}`);
+      }
     }
-    return request.socket?.remoteAddress || 'unknown';
+
+    return keys;
   }
 
-  private pruneStaleBuckets(windowStart: number): void {
-    for (const [k, timestamps] of this.hits.entries()) {
-      const recent = timestamps.filter((ts) => ts > windowStart);
-      if (recent.length === 0) {
-        this.hits.delete(k);
-      } else {
-        this.hits.set(k, recent);
+  private resolveAuthenticatedIdentity(
+    request: any
+  ): { tenantId: string; userId: string } | null {
+    if (request.tenantContext?.tenantId && request.tenantContext?.userId) {
+      return {
+        tenantId: request.tenantContext.tenantId,
+        userId: request.tenantContext.userId,
+      };
+    }
+
+    const authHeader = request.headers?.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      const claims = CryptoUtil.verifyToken<{ userId: string; tenantId: string }>(
+        authHeader.substring(7)
+      );
+      if (claims?.tenantId && claims?.userId) {
+        return { tenantId: claims.tenantId, userId: claims.userId };
       }
+    }
+
+    return null;
+  }
+
+  private setRateLimitHeaders(reply: any, result: RateLimitConsumeResult): void {
+    if (typeof reply?.header !== 'function') return;
+    const resetSec = Math.max(1, Math.ceil((result.resetAtMs - Date.now()) / 1000));
+    reply.header('RateLimit-Limit', String(result.limit));
+    reply.header('RateLimit-Remaining', String(result.remaining));
+    reply.header('RateLimit-Reset', String(resetSec));
+    reply.header('X-RateLimit-Limit', String(result.limit));
+    reply.header('X-RateLimit-Remaining', String(result.remaining));
+    if (!result.allowed && result.retryAfterSeconds > 0) {
+      reply.header('Retry-After', String(result.retryAfterSeconds));
     }
   }
 }

@@ -30,6 +30,7 @@ import {
   permissions,
   rolePermissions,
   authVerificationTokens,
+  tenantSubscriptions,
 } from '@restaurant-cloud/database';
 import {
   LoginRequest,
@@ -49,6 +50,7 @@ const OTP_COOLDOWN_MS = 60_000;
 const OTP_TTL_MINUTES = 15;
 const OTP_MAX_ATTEMPTS = 5;
 const LOGIN_MAX_FAILED_ATTEMPTS = 5;
+const DEFAULT_MAX_USERS = 10;
 // Valid scrypt format (32 hex salt : 128 hex key) used to equalize timing when email does not exist
 const DUMMY_PASSWORD_HASH =
   '00000000000000000000000000000000:' + '0'.repeat(128);
@@ -715,11 +717,13 @@ export class AuthService {
     if (callerPerms.includes('*')) return true;
     if (callerPerms.includes(requiredPerm)) return true;
     const parts = requiredPerm.split('.');
-    if (parts.length >= 2) {
-      if (callerPerms.includes(`${parts[0]}.manage`)) return true;
-      if (parts.length === 3 && callerPerms.includes(`${parts[0]}.${parts[1]}.manage`)) {
-        return true;
-      }
+    // Strictly mirror PermissionsGuard: `<domain>.manage` covers 2-part perms only;
+    // 3+-part perms require `<domain>.<subresource>.manage`.
+    if (parts.length === 2 && callerPerms.includes(`${parts[0]}.manage`)) {
+      return true;
+    }
+    if (parts.length >= 3 && callerPerms.includes(`${parts[0]}.${parts[1]}.manage`)) {
+      return true;
     }
     return false;
   }
@@ -769,9 +773,25 @@ export class AuthService {
 
     const callerPerms = context.scopes ?? [];
     const isWildcard = callerPerms.includes('*');
-    const callerUserScopes = (context.userScopes ?? []).filter(
+    const allCallerScopes = context.userScopes ?? [];
+    const callerDenyScopes = allCallerScopes.filter(
+      (s: any) => (s.accessMode ?? 'ALLOW').toUpperCase() === 'DENY'
+    );
+    const callerUserScopes = allCallerScopes.filter(
       (s: any) => (s.accessMode ?? 'ALLOW').toUpperCase() !== 'DENY'
     );
+    const callerHasBroadDeny = callerDenyScopes.some(
+      (s: any) => s.scopeType === 'GLOBAL' || s.scopeType === 'TENANT'
+    );
+    if (!isWildcard && callerHasBroadDeny) {
+      throw new ForbiddenException('تم حظر إسناد النطاقات بموجب سياسة الحظر (DENY) على حسابك.');
+    }
+    const isScopeDeniedForCaller = (type: string, id: string): boolean =>
+      !isWildcard &&
+      callerDenyScopes.some(
+        (ds: any) =>
+          String(ds.scopeType).toUpperCase() === type && (ds.scopeEntityId || ds.scopeId) === id
+      );
     const callerHasTenantScope =
       isWildcard ||
       callerUserScopes.some((s: any) => s.scopeType === 'GLOBAL' || s.scopeType === 'TENANT');
@@ -782,6 +802,10 @@ export class AuthService {
 
       if (sType === 'GLOBAL') {
         throw new ForbiddenException('لا يمكن إسناد نطاق GLOBAL من واجهة المستأجر.');
+      }
+
+      if (isScopeDeniedForCaller(sType, sId)) {
+        throw new ForbiddenException(`لا تملك صلاحية إسناد هذا النطاق المحظور (${sType}:${sId}).`);
       }
 
       if (sType === 'TENANT') {
@@ -877,14 +901,103 @@ export class AuthService {
     }
   }
 
+  /**
+   * Single Source of Truth for User Quota Enforcement (Phase 12A.2).
+   * Acquires a row-level FOR UPDATE lock on the tenant row (serializing all concurrent
+   * user creation and reactivation transactions for the same tenant), reads `max_users`
+   * from `tenant_subscriptions` (defaulting to DEFAULT_MAX_USERS=10 if no subscription row),
+   * and counts active memberships whose underlying user account is also ACTIVE.
+   */
+  private async assertAndReserveUserQuota(tx: any, tenantId: string): Promise<{ maxUsers: number; activeUsers: number }> {
+    // 1. Serialize concurrent seat allocations (createUser & reactivateUser) for this tenant
+    await tx
+      .select({ id: tenants.id })
+      .from(tenants)
+      .where(eq(tenants.id, tenantId))
+      .limit(1)
+      .for('update');
+
+    // 2. Read authoritative maxUsers limit from tenant_subscriptions
+    const [sub] = await tx
+      .select({ maxUsers: tenantSubscriptions.maxUsers })
+      .from(tenantSubscriptions)
+      .where(eq(tenantSubscriptions.tenantId, tenantId))
+      .limit(1);
+
+    const maxUsers =
+      typeof sub?.maxUsers === 'number' && sub.maxUsers > 0 ? sub.maxUsers : DEFAULT_MAX_USERS;
+
+    // 3. Count currently active seats (ACTIVE membership + ACTIVE user account)
+    const [countRow] = await tx
+      .select({ activeCount: sql<number>`count(*)::int` })
+      .from(userMemberships)
+      .innerJoin(users, eq(userMemberships.userId, users.id))
+      .where(
+        and(
+          eq(userMemberships.tenantId, tenantId),
+          eq(userMemberships.status, 'ACTIVE'),
+          eq(users.status, 'ACTIVE')
+        )
+      );
+
+    const activeUsers = Number(countRow?.activeCount ?? 0);
+    if (activeUsers >= maxUsers) {
+      throw new ForbiddenException({
+        error: 'USER_QUOTA_EXCEEDED',
+        code: 'USER_QUOTA_EXCEEDED',
+        message: `تم الوصول إلى الحد الأقصى لعدد المستخدمين المسموح به في باقتك (${maxUsers}). يرجى ترقية الباقة أو تعليق مستخدم حالي.`,
+        limit: maxUsers,
+        current: activeUsers,
+      });
+    }
+
+    return { maxUsers, activeUsers };
+  }
+
+  private deduplicateScopes(
+    scopeList?: Array<{ scopeType: string; scopeId: string }>
+  ): Array<{ scopeType: string; scopeId: string }> {
+    if (!scopeList || scopeList.length === 0) return [];
+    const seen = new Set<string>();
+    const result: Array<{ scopeType: string; scopeId: string }> = [];
+    for (const sc of scopeList) {
+      const normalizedType = String(sc.scopeType).toUpperCase();
+      const key = `${normalizedType}:${sc.scopeId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push({ scopeType: normalizedType, scopeId: sc.scopeId });
+      }
+    }
+    return result;
+  }
+
   private async assertCanModifyTargetMembership(
     tx: any,
     context: TenantContext,
     targetUserId: string,
-    targetCurrentRoleId: string
+    targetCurrentRoleId: string,
+    targetMembershipId: string
   ): Promise<void> {
     if (targetUserId === context.userId) {
       throw new ForbiddenException('لا يمكنك تعديل صلاحياتك أو حالة حسابك بنفسك.');
+    }
+
+    // Prevent tenant admins from tampering with platform administrator accounts
+    const [[targetUser], [callerUser]] = await Promise.all([
+      tx
+        .select({ isPlatformAdmin: users.isPlatformAdmin })
+        .from(users)
+        .where(eq(users.id, targetUserId))
+        .limit(1),
+      tx
+        .select({ isPlatformAdmin: users.isPlatformAdmin })
+        .from(users)
+        .where(eq(users.id, context.userId))
+        .limit(1),
+    ]);
+
+    if (targetUser?.isPlatformAdmin && !callerUser?.isPlatformAdmin) {
+      throw new ForbiddenException('لا يمكنك تعديل صلاحيات أو حالة مستخدم منصة.');
     }
 
     const callerPerms = context.scopes ?? [];
@@ -903,63 +1016,126 @@ export class AuthService {
         );
       }
     }
+
+    // Prevent lateral cross-branch tampering: non-TENANT callers may only modify targets
+    // whose existing ALLOW scopes fall strictly within the caller's own allowed scopes.
+    const callerAllowScopes = (context.userScopes ?? []).filter(
+      (s: any) => (s.accessMode ?? 'ALLOW').toUpperCase() !== 'DENY'
+    );
+    const callerHasTenantScope = callerAllowScopes.some(
+      (s: any) => s.scopeType === 'GLOBAL' || s.scopeType === 'TENANT'
+    );
+    if (!callerHasTenantScope) {
+      const targetScopes = await tx
+        .select({
+          scopeType: membershipScopes.scopeType,
+          scopeId: membershipScopes.scopeId,
+          accessMode: membershipScopes.accessMode,
+        })
+        .from(membershipScopes)
+        .where(eq(membershipScopes.membershipId, targetMembershipId));
+
+      const targetAllowScopes = targetScopes.filter(
+        (s: any) => (s.accessMode ?? 'ALLOW').toUpperCase() !== 'DENY'
+      );
+
+      for (const ts of targetAllowScopes) {
+        const tsType = String(ts.scopeType).toUpperCase();
+        if (tsType === 'GLOBAL' || tsType === 'TENANT' || tsType === 'GROUP') {
+          throw new ForbiddenException(
+            'لا يمكنك تعديل مستخدم يمتلك نطاق وصول أوسع من نطاقك المصرح به.'
+          );
+        }
+        const coveredDirectly = callerAllowScopes.some(
+          (cs: any) =>
+            String(cs.scopeType).toUpperCase() === tsType &&
+            (cs.scopeEntityId || cs.scopeId) === ts.scopeId
+        );
+        if (coveredDirectly) continue;
+
+        if (tsType === 'BRANCH') {
+          const [br] = await tx
+            .select({ legalEntityId: branches.legalEntityId })
+            .from(branches)
+            .where(and(eq(branches.id, ts.scopeId), eq(branches.tenantId, context.tenantId)))
+            .limit(1);
+          const coveredByEntity =
+            br?.legalEntityId &&
+            callerAllowScopes.some(
+              (cs: any) =>
+                String(cs.scopeType).toUpperCase() === 'LEGAL_ENTITY' &&
+                (cs.scopeEntityId || cs.scopeId) === br.legalEntityId
+            );
+          if (coveredByEntity) continue;
+        }
+
+        throw new ForbiddenException(
+          'لا يمكنك تعديل مستخدم يقع نطاق وصوله خارج الفروع أو الشركات المصرح لك بإدارتها.'
+        );
+      }
+    }
   }
 
   async createUser(context: TenantContext, dto: CreateUserRequest) {
-    const db = this.dbService.db;
+    const normalizedEmail = dto.email.trim().toLowerCase();
+    const uniqueScopes = this.deduplicateScopes(dto.scopes);
+    // Pre-hash password outside the DB lock so scrypt CPU time does not hold the tenant FOR UPDATE lock
+    const hashedPassword = await CryptoUtil.hashPassword(dto.password);
 
-    // Validate role ownership, privilege subset & scope ownership BEFORE creating user/membership
-    await this.dbService.withTenantContext(context, async (tx) => {
-      await this.assertValidAssignableRole(tx, context, dto.roleId);
-      await this.assertValidScopesForTenant(tx, context, dto.scopes);
-    });
-
-    // Check if user exists or create
-    let [existingUser] = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, dto.email.toLowerCase()))
-      .limit(1);
-
-    if (!existingUser) {
-      const hashedPassword = await CryptoUtil.hashPassword(dto.password);
-      [existingUser] = await db
-        .insert(users)
-        .values({
-          email: dto.email.toLowerCase(),
-          displayName: dto.displayName,
-          phone: dto.phone,
-          passwordHash: hashedPassword,
-        })
-        .returning();
-    }
-
-    if (!existingUser) throw new Error('Failed to create or retrieve user');
-
-    // Check membership & create Membership + Scopes inside atomic Tenant Context transaction
+    // Execute validation, atomic quota reservation, user/membership creation, scopes & audit inside ONE transaction
     return await this.dbService.withTenantContext(context, async (tx) => {
+      // 1. Validate role ownership, privilege subset & scope ownership
+      await this.assertValidAssignableRole(tx, context, dto.roleId);
+      await this.assertValidScopesForTenant(tx, context, uniqueScopes);
+
+      // 2. Atomically lock tenant row & enforce maxUsers quota
+      await this.assertAndReserveUserQuota(tx, context.tenantId);
+
+      // 3. Find or create user account atomically inside the same transaction (zero orphaned users on failure)
+      let [existingUser] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.email, normalizedEmail))
+        .limit(1);
+
+      if (!existingUser) {
+        [existingUser] = await tx
+          .insert(users)
+          .values({
+            email: normalizedEmail,
+            displayName: dto.displayName,
+            phone: dto.phone,
+            passwordHash: hashedPassword,
+          })
+          .returning();
+      }
+
+      if (!existingUser) throw new Error('Failed to create or retrieve user');
+
+      // 4. Reject duplicate membership within the same tenant
       const [existingMembership] = await tx
         .select()
         .from(userMemberships)
         .where(
           and(
             eq(userMemberships.tenantId, context.tenantId),
-            eq(userMemberships.userId, existingUser!.id)
+            eq(userMemberships.userId, existingUser.id)
           )
         )
         .limit(1);
 
       if (existingMembership) {
         throw new ConflictException(
-          `User '${existingUser!.email}' is already a member of this organization`
+          `User '${existingUser.email}' is already a member of this organization`
         );
       }
 
+      // 5. Create active membership & deduplicated scopes
       const [membership] = await tx
         .insert(userMemberships)
         .values({
           tenantId: context.tenantId,
-          userId: existingUser!.id,
+          userId: existingUser.id,
           roleId: dto.roleId,
           status: 'ACTIVE',
         })
@@ -967,16 +1143,13 @@ export class AuthService {
 
       if (!membership) throw new Error('Failed to create membership');
 
-      // Insert Scopes
-      if (dto.scopes && dto.scopes.length > 0) {
-        for (const scope of dto.scopes) {
-          await tx.insert(membershipScopes).values({
-            membershipId: membership.id,
-            scopeType: scope.scopeType,
-            scopeId: scope.scopeId,
-            accessMode: 'ALLOW',
-          });
-        }
+      for (const scope of uniqueScopes) {
+        await tx.insert(membershipScopes).values({
+          membershipId: membership.id,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          accessMode: 'ALLOW',
+        });
       }
 
       await this.auditService.log(
@@ -986,16 +1159,20 @@ export class AuthService {
           action: 'USER_MEMBER_INVITED',
           entityType: 'user_membership',
           entityId: membership.id,
-          afterState: { email: existingUser!.email, roleId: dto.roleId },
+          afterState: {
+            email: existingUser.email,
+            roleId: dto.roleId,
+            scopes: uniqueScopes,
+          },
         },
         tx
       );
 
       return {
-        userId: existingUser!.id,
+        userId: existingUser.id,
         membershipId: membership.id,
-        email: existingUser!.email,
-        displayName: existingUser!.displayName,
+        email: existingUser.email,
+        displayName: existingUser.displayName,
       };
     });
   }
@@ -1087,9 +1264,20 @@ export class AuthService {
 
   /**
    * Updates user membership status (ACTIVE or SUSPENDED)
+   * Enforces atomic maxUsers quota when reactivating a non-ACTIVE membership to ACTIVE.
    */
   async updateUserStatus(context: TenantContext, userId: string, dto: UpdateUserStatusRequest) {
     return await this.dbService.withTenantContext(context, async (tx) => {
+      // Lock tenant row FIRST when reactivating to maintain consistent lock order (tenants -> user_memberships)
+      if (dto.status === 'ACTIVE') {
+        await tx
+          .select({ id: tenants.id })
+          .from(tenants)
+          .where(eq(tenants.id, context.tenantId))
+          .limit(1)
+          .for('update');
+      }
+
       const [existing] = await tx
         .select()
         .from(userMemberships)
@@ -1099,11 +1287,17 @@ export class AuthService {
             eq(userMemberships.userId, userId)
           )
         )
-        .limit(1);
+        .limit(1)
+        .for('update');
 
       if (!existing) throw new NotFoundException(`User '${userId}' not found in organization`);
 
-      await this.assertCanModifyTargetMembership(tx, context, userId, existing.roleId);
+      await this.assertCanModifyTargetMembership(tx, context, userId, existing.roleId, existing.id);
+
+      // Atomic reactivation quota check: only when transitioning from non-ACTIVE -> ACTIVE
+      if (dto.status === 'ACTIVE' && existing.status !== 'ACTIVE') {
+        await this.assertAndReserveUserQuota(tx, context.tenantId);
+      }
 
       const [updated] = await tx
         .update(userMemberships)
@@ -1127,9 +1321,11 @@ export class AuthService {
   }
 
   /**
-   * Updates user role and branch/entity scopes
+   * Updates user role and branch/entity scopes (idempotent, deduplicated, tenant-isolated)
    */
   async updateUserScopes(context: TenantContext, userId: string, dto: UpdateUserScopesRequest) {
+    const uniqueScopes = this.deduplicateScopes(dto.scopes);
+
     return await this.dbService.withTenantContext(context, async (tx) => {
       const [membership] = await tx
         .select()
@@ -1140,13 +1336,24 @@ export class AuthService {
             eq(userMemberships.userId, userId)
           )
         )
-        .limit(1);
+        .limit(1)
+        .for('update');
 
       if (!membership) throw new NotFoundException(`User '${userId}' not found in organization`);
 
-      await this.assertCanModifyTargetMembership(tx, context, userId, membership.roleId);
+      await this.assertCanModifyTargetMembership(tx, context, userId, membership.roleId, membership.id);
+
+      const priorScopes = await tx
+        .select({
+          scopeType: membershipScopes.scopeType,
+          scopeId: membershipScopes.scopeId,
+          accessMode: membershipScopes.accessMode,
+        })
+        .from(membershipScopes)
+        .where(eq(membershipScopes.membershipId, membership.id));
 
       // Validate target role ownership & privilege subset
+      const nextRoleId = dto.roleId ?? membership.roleId;
       if (dto.roleId && dto.roleId !== membership.roleId) {
         await this.assertValidAssignableRole(tx, context, dto.roleId);
         await tx
@@ -1156,22 +1363,20 @@ export class AuthService {
       }
 
       // Validate all requested scopes belong to this tenant & caller's authority
-      await this.assertValidScopesForTenant(tx, context, dto.scopes);
+      await this.assertValidScopesForTenant(tx, context, uniqueScopes);
 
-      // Replace scopes
+      // Idempotently replace scopes (empty array explicitly means NO branch/entity access)
       await tx
         .delete(membershipScopes)
         .where(eq(membershipScopes.membershipId, membership.id));
 
-      if (dto.scopes && dto.scopes.length > 0) {
-        for (const scope of dto.scopes) {
-          await tx.insert(membershipScopes).values({
-            membershipId: membership.id,
-            scopeType: scope.scopeType,
-            scopeId: scope.scopeId,
-            accessMode: 'ALLOW',
-          });
-        }
+      for (const scope of uniqueScopes) {
+        await tx.insert(membershipScopes).values({
+          membershipId: membership.id,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          accessMode: 'ALLOW',
+        });
       }
 
       await this.auditService.log({
@@ -1180,15 +1385,16 @@ export class AuthService {
         action: 'USER_SCOPES_UPDATED',
         entityType: 'user_membership',
         entityId: membership.id,
-        afterState: dto,
+        beforeState: { roleId: membership.roleId, scopes: priorScopes },
+        afterState: { roleId: nextRoleId, scopes: uniqueScopes },
       }, tx);
 
       invalidateTenantCache(context.tenantId, userId);
       return {
         userId,
         membershipId: membership.id,
-        roleId: dto.roleId || membership.roleId,
-        scopes: dto.scopes,
+        roleId: nextRoleId,
+        scopes: uniqueScopes,
       };
     });
   }

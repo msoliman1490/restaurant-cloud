@@ -3,6 +3,7 @@ import { ApiError, apiClient, generateIdempotencyKey } from '../src/api/client';
 import { checkPermission } from '../src/context/AuthContext';
 import { NAVIGATION_GROUPS, canAccessNavItem, findNavItem } from '../src/config/navigation';
 import { onRequest as rootApiProxyOnRequest } from '../../../functions/api/[[catchall]]';
+import { buildUserScopePayload, classifyMemberScopes } from '../src/utils/userScopes';
 
 describe('Phase 7 — Frontend API Client, RBAC & Navigation Alignment', () => {
   afterEach(() => {
@@ -335,5 +336,52 @@ describe('Phase 7 — Frontend API Client, RBAC & Navigation Alignment', () => {
       env: { BACKEND_ORIGIN_URL: 'https://api-staging.example.com' },
     });
     expect(badPathRes.status).toBe(400);
+  });
+
+  it('8. Phase 12A.2 User Scopes: empty branch scope means NO_ACCESS (never ALL_BRANCHES) and TENANT mode emits explicit tenant scope', () => {
+    const tenantId = '11111111-1111-4111-8111-111111111111';
+    const branch1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+    const branch2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+
+    // Empty scopes MUST classify as NO_ACCESS, NEVER ALL_BRANCHES
+    expect(classifyMemberScopes([])).toEqual({
+      kind: 'NO_ACCESS',
+      mode: 'NONE',
+      branchIds: [],
+      allowScopes: [],
+    });
+
+    // Explicit TENANT ALLOW classifies as ALL_BRANCHES
+    expect(
+      classifyMemberScopes([{ scopeType: 'TENANT', scopeId: tenantId, accessMode: 'ALLOW' }]).kind
+    ).toBe('ALL_BRANCHES');
+
+    // Explicit TENANT DENY overrides ALLOW and classifies as NO_ACCESS
+    expect(
+      classifyMemberScopes([
+        { scopeType: 'TENANT', scopeId: tenantId, accessMode: 'ALLOW' },
+        { scopeType: 'TENANT', scopeId: tenantId, accessMode: 'DENY' },
+      ]).kind
+    ).toBe('NO_ACCESS');
+
+    // Branch-scoped membership classifies as SCOPED with exact branch IDs
+    const scoped = classifyMemberScopes([
+      { scopeType: 'BRANCH', scopeId: branch1, accessMode: 'ALLOW' },
+      { scopeType: 'BRANCH', scopeId: branch2, accessMode: 'ALLOW' },
+    ]);
+    expect(scoped.kind).toBe('SCOPED');
+    expect(scoped.mode).toBe('BRANCHES');
+    expect(scoped.branchIds).toEqual([branch1, branch2]);
+
+    // Explicit payload builders
+    expect(buildUserScopePayload('TENANT', tenantId, [])).toEqual([
+      { scopeType: 'TENANT', scopeId: tenantId },
+    ]);
+    expect(buildUserScopePayload('NONE', tenantId, [branch1])).toEqual([]);
+    expect(buildUserScopePayload('BRANCHES', tenantId, [branch1, branch1, branch2])).toEqual([
+      { scopeType: 'BRANCH', scopeId: branch1 },
+      { scopeType: 'BRANCH', scopeId: branch2 },
+    ]);
+    expect(() => buildUserScopePayload('TENANT', null, [])).toThrow();
   });
 });

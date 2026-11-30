@@ -4,6 +4,11 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useLocale } from '../context/LocaleContext';
 import {
+  buildUserScopePayload,
+  classifyMemberScopes,
+  UserScopeMode,
+} from '../utils/userScopes';
+import {
   Users,
   UserPlus,
   Shield,
@@ -14,6 +19,7 @@ import {
   X,
   Lock,
   Unlock,
+  SlidersHorizontal,
 } from 'lucide-react';
 
 interface MemberItem {
@@ -45,7 +51,7 @@ interface RoleItem {
 }
 
 export const UsersView: React.FC = () => {
-  const { hierarchy } = useAuth();
+  const { hierarchy, activeTenant, user: currentUser } = useAuth();
   const [members, setMembers] = useState<MemberItem[]>([]);
   const [roles, setRoles] = useState<RoleItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -58,21 +64,34 @@ export const UsersView: React.FC = () => {
   // Invite Modal
   const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
 
+  // Edit Scopes Modal (PUT /users/:id/scopes)
+  const [editingMember, setEditingMember] = useState<MemberItem | null>(null);
+  const [editScopeForm, setEditScopeForm] = useState({
+    roleId: '',
+    scopeMode: 'BRANCHES' as UserScopeMode,
+    selectedBranchIds: [] as string[],
+    preservedNonBranchScopes: [] as Array<{ scopeType: string; scopeId: string }>,
+  });
+  const [editModalError, setEditModalError] = useState<string | null>(null);
+  const [isUpdatingScopes, setIsUpdatingScopes] = useState(false);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isInviteModalOpen) {
-        setIsInviteModalOpen(false);
+      if (e.key === 'Escape') {
+        if (isInviteModalOpen) setIsInviteModalOpen(false);
+        if (editingMember) setEditingMember(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isInviteModalOpen]);
+  }, [isInviteModalOpen, editingMember]);
   const [inviteForm, setInviteForm] = useState({
     displayName: '',
     email: '',
     phone: '',
     password: '',
     roleId: '',
+    scopeMode: 'BRANCHES' as UserScopeMode,
     selectedBranchIds: [] as string[],
   });
 
@@ -120,16 +139,86 @@ export const UsersView: React.FC = () => {
     }
   };
 
+  const openEditScopesModal = (member: MemberItem) => {
+    const classified = classifyMemberScopes(member.scopes);
+    const nonBranchScopes = classified.allowScopes
+      .filter((s) => {
+        const t = String(s.scopeType).toUpperCase();
+        return t !== 'BRANCH' && t !== 'TENANT' && t !== 'GLOBAL';
+      })
+      .map((s) => ({ scopeType: String(s.scopeType).toUpperCase(), scopeId: s.scopeId }));
+    setEditModalError(null);
+    setEditingMember(member);
+    setEditScopeForm({
+      roleId: member.roleId,
+      scopeMode: classified.mode,
+      selectedBranchIds: classified.branchIds,
+      preservedNonBranchScopes: nonBranchScopes,
+    });
+  };
+
+  const handleUpdateScopes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingMember) return;
+    setIsUpdatingScopes(true);
+    setEditModalError(null);
+    setError(null);
+    try {
+      if (
+        editScopeForm.scopeMode === 'BRANCHES' &&
+        editScopeForm.selectedBranchIds.length === 0 &&
+        editScopeForm.preservedNonBranchScopes.length === 0
+      ) {
+        setEditModalError('يرجى تحديد فرع واحد على الأقل أو اختيار "بدون صلاحية فروع" بشكل صريح.');
+        setIsUpdatingScopes(false);
+        return;
+      }
+      const baseScopes = buildUserScopePayload(
+        editScopeForm.scopeMode,
+        activeTenant?.id,
+        editScopeForm.selectedBranchIds
+      );
+      const scopes =
+        editScopeForm.scopeMode === 'BRANCHES'
+          ? [...editScopeForm.preservedNonBranchScopes, ...baseScopes]
+          : baseScopes;
+      await apiClient.request(`/users/${editingMember.userId}/scopes`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          roleId: editScopeForm.roleId,
+          scopes,
+        }),
+      });
+      const msg = `تم تحديث نطاق وصلاحيات المستخدم '${editingMember.displayName}' بنجاح`;
+      toast.success(msg);
+      setSuccessMsg(msg);
+      setEditingMember(null);
+      await fetchData();
+    } catch (err: any) {
+      const errMsg = err?.message || 'فشل في تحديث نطاق المستخدم';
+      setEditModalError(errMsg);
+      toast.error(errMsg);
+    } finally {
+      setIsUpdatingScopes(false);
+    }
+  };
+
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmitting(true);
     setError(null);
     setModalError(null);
     try {
-      const scopes = inviteForm.selectedBranchIds.map((branchId) => ({
-        scopeType: 'BRANCH',
-        scopeId: branchId,
-      }));
+      if (inviteForm.scopeMode === 'BRANCHES' && inviteForm.selectedBranchIds.length === 0) {
+        setModalError('يرجى تحديد فرع واحد على الأقل أو اختيار "وصول شامل للمنشأة" أو "بدون صلاحية فروع".');
+        setIsSubmitting(false);
+        return;
+      }
+      const scopes = buildUserScopePayload(
+        inviteForm.scopeMode,
+        activeTenant?.id,
+        inviteForm.selectedBranchIds
+      );
 
       await apiClient.request('/users', {
         method: 'POST',
@@ -153,6 +242,7 @@ export const UsersView: React.FC = () => {
         phone: '',
         password: '',
         roleId: roles[0]?.id || '',
+        scopeMode: 'BRANCHES',
         selectedBranchIds: [],
       });
       await fetchData();
@@ -266,23 +356,39 @@ export const UsersView: React.FC = () => {
                       </span>
                     </td>
                     <td className="px-6 py-4">
-                      {m.scopes.length === 0 ? (
-                        <span className="text-xs text-slate-400 font-medium">كل الفروع (شامل)</span>
-                      ) : (
-                        <div className="flex flex-wrap gap-1 max-w-xs">
-                          {m.scopes.map((sc) => {
-                            const branch = hierarchy?.branches.find((b) => b.id === sc.scopeId);
-                            return (
-                              <span
-                                key={sc.id}
-                                className="text-[11px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-medium"
-                              >
-                                {branch?.name || sc.scopeId.slice(0, 8)}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
+                      {(() => {
+                        const classified = classifyMemberScopes(m.scopes);
+                        if (classified.kind === 'ALL_BRANCHES') {
+                          return (
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              كل الفروع (نطاق المنشأة)
+                            </span>
+                          );
+                        }
+                        if (classified.kind === 'NO_ACCESS') {
+                          return (
+                            <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                              لا يوجد وصول للفروع (غير مخصص)
+                            </span>
+                          );
+                        }
+                        return (
+                          <div className="flex flex-wrap gap-1 max-w-xs">
+                            {classified.allowScopes.map((sc) => {
+                              const branch = hierarchy?.branches.find((b) => b.id === sc.scopeId);
+                              const entity = hierarchy?.legalEntities.find((le) => le.id === sc.scopeId);
+                              return (
+                                <span
+                                  key={sc.id || `${sc.scopeType}:${sc.scopeId}`}
+                                  className="text-[11px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-medium"
+                                >
+                                  {branch?.name || entity?.commercialName || entity?.legalName || sc.scopeId.slice(0, 8)}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="px-6 py-4">
                       <span
@@ -299,27 +405,39 @@ export const UsersView: React.FC = () => {
                       {new Date(m.createdAt).toLocaleDateString('ar-SA')}
                     </td>
                     <td className="px-6 py-4 text-center">
-                      <button
-                        onClick={() => handleToggleStatus(m)}
-                        className={`p-2 rounded-xl border text-xs font-semibold transition-all inline-flex items-center gap-1 ${
-                          m.membershipStatus === 'ACTIVE'
-                            ? 'border-rose-200 text-rose-600 hover:bg-rose-50'
-                            : 'border-emerald-200 text-emerald-600 hover:bg-emerald-50'
-                        }`}
-                        title={m.membershipStatus === 'ACTIVE' ? 'تعليق الحساب' : 'تنشيط الحساب'}
-                      >
-                        {m.membershipStatus === 'ACTIVE' ? (
-                          <>
-                            <Lock className="w-3.5 h-3.5" />
-                            تعليق
-                          </>
-                        ) : (
-                          <>
-                            <Unlock className="w-3.5 h-3.5" />
-                            تنشيط
-                          </>
-                        )}
-                      </button>
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          onClick={() => openEditScopesModal(m)}
+                          disabled={m.userId === currentUser?.id}
+                          className="p-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition-all inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                          title="تعديل الدور ونطاق الفروع"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          النطاق
+                        </button>
+                        <button
+                          onClick={() => handleToggleStatus(m)}
+                          disabled={m.userId === currentUser?.id}
+                          className={`p-2 rounded-xl border text-xs font-semibold transition-all inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed ${
+                            m.membershipStatus === 'ACTIVE'
+                              ? 'border-rose-200 text-rose-600 hover:bg-rose-50'
+                              : 'border-emerald-200 text-emerald-600 hover:bg-emerald-50'
+                          }`}
+                          title={m.membershipStatus === 'ACTIVE' ? 'تعليق الحساب' : 'تنشيط الحساب'}
+                        >
+                          {m.membershipStatus === 'ACTIVE' ? (
+                            <>
+                              <Lock className="w-3.5 h-3.5" />
+                              تعليق
+                            </>
+                          ) : (
+                            <>
+                              <Unlock className="w-3.5 h-3.5" />
+                              تنشيط
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -417,14 +535,59 @@ export const UsersView: React.FC = () => {
                 </select>
               </div>
 
-              {hierarchy?.branches && hierarchy.branches.length > 0 && (
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
-                    الفروع المصرح بها (نطاق الوصول):
-                  </label>
-                  <p className="text-xs text-slate-400 mb-2">
-                    اتركها فارغة إذا كان للمستخدم وصول شامل لكل فروع المنشأة.
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1.5">
+                  نطاق الوصول للفروع (Scope) *
+                </label>
+                <div className="grid grid-cols-3 gap-2 mb-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setInviteForm({ ...inviteForm, scopeMode: 'BRANCHES' })}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      inviteForm.scopeMode === 'BRANCHES'
+                        ? 'border-[#0D6E4F] bg-emerald-50 text-[#0D6E4F]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    فروع محددة
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInviteForm({ ...inviteForm, scopeMode: 'TENANT', selectedBranchIds: [] })}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      inviteForm.scopeMode === 'TENANT'
+                        ? 'border-[#0D6E4F] bg-emerald-50 text-[#0D6E4F]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    كل فروع المنشأة
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInviteForm({ ...inviteForm, scopeMode: 'NONE', selectedBranchIds: [] })}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      inviteForm.scopeMode === 'NONE'
+                        ? 'border-amber-500 bg-amber-50 text-amber-800'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    بدون صلاحية فروع
+                  </button>
+                </div>
+
+                {inviteForm.scopeMode === 'TENANT' && (
+                  <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">
+                    سيتم إسناد نطاق صريح على مستوى المنشأة (TENANT) يمنح وصولًا شاملاً لجميع الفروع.
                   </p>
+                )}
+
+                {inviteForm.scopeMode === 'NONE' && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                    النطاق الفارغ يعني عدم منح المستخدم أي صلاحية وصول للفروع حتى يتم تعيينها لاحقاً.
+                  </p>
+                )}
+
+                {inviteForm.scopeMode === 'BRANCHES' && hierarchy?.branches && hierarchy.branches.length > 0 && (
                   <div className="grid grid-cols-2 gap-2 max-h-36 overflow-y-auto p-2 border border-slate-200 rounded-xl">
                     {hierarchy.branches.map((b) => (
                       <label key={b.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
@@ -450,8 +613,8 @@ export const UsersView: React.FC = () => {
                       </label>
                     ))}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
 
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">
                 <button
@@ -468,6 +631,154 @@ export const UsersView: React.FC = () => {
                 >
                   {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
                   إضافة المستخدم
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit User Scopes Modal (PUT /users/:id/scopes) */}
+      {editingMember && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-3xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 space-y-5 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="font-bold text-lg text-slate-900">تعديل الدور ونطاق الفروع</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {editingMember.displayName} ({editingMember.email})
+                </p>
+              </div>
+              <button
+                onClick={() => setEditingMember(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {editModalError && (
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+                <span>{editModalError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleUpdateScopes} className="space-y-4 text-sm">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">الدور الوظيفي *</label>
+                <select
+                  required
+                  value={editScopeForm.roleId}
+                  onChange={(e) => setEditScopeForm({ ...editScopeForm, roleId: e.target.value })}
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-[#0D6E4F]/20"
+                >
+                  {roles.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1.5">نطاق الفروع (Scope) *</label>
+                <div className="grid grid-cols-3 gap-2 mb-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditScopeForm({ ...editScopeForm, scopeMode: 'BRANCHES' })}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      editScopeForm.scopeMode === 'BRANCHES'
+                        ? 'border-[#0D6E4F] bg-emerald-50 text-[#0D6E4F]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    فروع محددة
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditScopeForm({ ...editScopeForm, scopeMode: 'TENANT', selectedBranchIds: [] })
+                    }
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      editScopeForm.scopeMode === 'TENANT'
+                        ? 'border-[#0D6E4F] bg-emerald-50 text-[#0D6E4F]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    كل فروع المنشأة
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditScopeForm({ ...editScopeForm, scopeMode: 'NONE', selectedBranchIds: [] })
+                    }
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                      editScopeForm.scopeMode === 'NONE'
+                        ? 'border-amber-500 bg-amber-50 text-amber-800'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    بدون صلاحية فروع
+                  </button>
+                </div>
+
+                {editScopeForm.scopeMode === 'TENANT' && (
+                  <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">
+                    يمنح المستخدم وصولًا صريحًا على مستوى المنشأة (TENANT) لجميع الفروع.
+                  </p>
+                )}
+
+                {editScopeForm.scopeMode === 'NONE' && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                    إزالة النطاق تمنع المستخدم من الوصول لأي فرع (Fail-Closed).
+                  </p>
+                )}
+
+                {editScopeForm.scopeMode === 'BRANCHES' && hierarchy?.branches && hierarchy.branches.length > 0 && (
+                  <div className="grid grid-cols-2 gap-2 max-h-36 overflow-y-auto p-2 border border-slate-200 rounded-xl">
+                    {hierarchy.branches.map((b) => (
+                      <label key={b.id} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={editScopeForm.selectedBranchIds.includes(b.id)}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setEditScopeForm({
+                                ...editScopeForm,
+                                selectedBranchIds: [...editScopeForm.selectedBranchIds, b.id],
+                              });
+                            } else {
+                              setEditScopeForm({
+                                ...editScopeForm,
+                                selectedBranchIds: editScopeForm.selectedBranchIds.filter((id) => id !== b.id),
+                              });
+                            }
+                          }}
+                          className="rounded text-[#0D6E4F] focus:ring-[#0D6E4F]"
+                        />
+                        <span>{b.name} ({b.code})</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingMember(null)}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={isUpdatingScopes}
+                  className="flex items-center gap-2 px-5 py-2 rounded-xl bg-[#0D6E4F] text-white font-semibold hover:bg-[#0A583F] disabled:opacity-50"
+                >
+                  {isUpdatingScopes && <Loader2 className="w-4 h-4 animate-spin" />}
+                  حفظ النطاق
                 </button>
               </div>
             </form>

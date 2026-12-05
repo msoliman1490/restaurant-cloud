@@ -14,6 +14,7 @@ import {
   RateLimitConsumeResult,
   RateLimitStore,
 } from '../rate-limit/rate-limit.store';
+import { RedisRateLimitStore } from '../rate-limit/redis-rate-limit.store';
 import {
   extractTrustedClientIp,
   hashRateLimitIdentifier,
@@ -32,10 +33,22 @@ export class RateLimitGuard implements CanActivate {
   private readonly store: RateLimitStore;
 
   constructor(@Optional() store?: RateLimitStore) {
-    this.store = store ?? new InMemoryRateLimitStore();
+    if (store) {
+      this.store = store;
+    } else if (process.env.REDIS_URL?.trim()) {
+      const timeoutMs = Number.parseInt(process.env.REDIS_RATE_LIMIT_TIMEOUT_MS || '1500', 10);
+      this.store = new RedisRateLimitStore({
+        url: process.env.REDIS_URL.trim(),
+        timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : 1500,
+      });
+      this.logger.log('RateLimitGuard initialized with distributed RedisRateLimitStore.');
+    } else {
+      this.store = new InMemoryRateLimitStore();
+    }
+
     if (process.env.RATE_LIMIT_MULTI_INSTANCE === 'true' && !this.store.isDistributed) {
       this.logger.warn(
-        'RATE_LIMIT_MULTI_INSTANCE=true is set, but RateLimitGuard is using single-instance InMemoryRateLimitStore. Provision a distributed Redis store before running multiple API instances.'
+        'RATE_LIMIT_MULTI_INSTANCE=true is set, but RateLimitGuard is using single-instance InMemoryRateLimitStore. Configure REDIS_URL before running multiple API instances.'
       );
     }
   }

@@ -287,6 +287,13 @@ export const CatalogView: React.FC = () => {
     setIsProductModalOpen(true);
   };
 
+  const parseTaxRateValue = (raw: string): number => {
+    const trimmed = String(raw ?? '').trim();
+    if (trimmed === '') return 0.15;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0.15;
+  };
+
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.sku || !formData.nameAr || !formData.nameEn) {
@@ -318,7 +325,7 @@ export const CatalogView: React.FC = () => {
           productType: formData.productType,
           defaultCost: (parseFloat(formData.defaultCost) || 0).toFixed(4),
           defaultPrice: (parseFloat(formData.defaultPrice) || 0).toFixed(4),
-          taxRate: (parseFloat(formData.taxRate) || 0.15).toFixed(4),
+          taxRate: parseTaxRateValue(formData.taxRate).toFixed(4),
           minStockLevel: formData.minStockLevel ? (parseFloat(formData.minStockLevel) || 0).toFixed(4) : null,
           maxStockLevel: formData.maxStockLevel ? (parseFloat(formData.maxStockLevel) || 0).toFixed(4) : null,
           isSold: formData.isSold,
@@ -336,7 +343,7 @@ export const CatalogView: React.FC = () => {
           nameEn: formData.nameEn,
           description: formData.description || null,
           productType: formData.productType,
-          taxRate: (parseFloat(formData.taxRate) || 0.15).toFixed(4),
+          taxRate: parseTaxRateValue(formData.taxRate).toFixed(4),
           minStockLevel: formData.minStockLevel ? (parseFloat(formData.minStockLevel) || 0).toFixed(4) : null,
           maxStockLevel: formData.maxStockLevel ? (parseFloat(formData.maxStockLevel) || 0).toFixed(4) : null,
           isSold: formData.isSold,
@@ -1269,14 +1276,14 @@ export const CatalogView: React.FC = () => {
                       <div className="text-2xl font-bold font-mono text-emerald-700 mt-1">
                         {(
                           (parseFloat(formData.defaultPrice) || 0) *
-                          (1 + (parseFloat(formData.taxRate) || 0.15))
+                          (1 + parseTaxRateValue(formData.taxRate))
                         ).toFixed(2)}{' '}
                         ر.س
                       </div>
                       <span className="text-[11px] text-emerald-600 mt-0.5">
                         مقدار الضريبة: {(
                           (parseFloat(formData.defaultPrice) || 0) *
-                          (parseFloat(formData.taxRate) || 0.15)
+                          parseTaxRateValue(formData.taxRate)
                         ).toFixed(2)} ر.س
                       </span>
                     </div>

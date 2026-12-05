@@ -29,6 +29,10 @@ import {
   warehouses,
   businessPartners,
   partnerBalances,
+  partnerCompanySettings,
+  items,
+  itemVariants,
+  branchItemPrices,
   journalEntries,
   journalLines,
   branches,
@@ -1201,36 +1205,189 @@ export class SalesService {
         }
       }
 
-      // 2. Compute Lines, Tax and Grand Total
+      // 2. Authoritative Server-Side Pricing, Modifiers, Discount & VAT Calculation
+      const uniqueItemIds = Array.from(new Set(dto.lines.map((l) => l.itemId)));
+      const [catalogItems, branchPriceRows, variantRows] = await Promise.all([
+        tx
+          .select({
+            id: items.id,
+            legalEntityOwnerId: items.legalEntityOwnerId,
+            nameAr: items.nameAr,
+            defaultPrice: items.defaultPrice,
+            taxRate: items.taxRate,
+            isSold: items.isSold,
+            isActive: items.isActive,
+            isArchived: items.isArchived,
+          })
+          .from(items)
+          .where(and(eq(items.tenantId, context.tenantId), inArray(items.id, uniqueItemIds))),
+        tx
+          .select({
+            itemId: branchItemPrices.itemId,
+            price: branchItemPrices.price,
+            isAvailable: branchItemPrices.isAvailable,
+          })
+          .from(branchItemPrices)
+          .where(
+            and(
+              eq(branchItemPrices.tenantId, context.tenantId),
+              eq(branchItemPrices.branchId, dto.branchId),
+              inArray(branchItemPrices.itemId, uniqueItemIds)
+            )
+          ),
+        tx
+          .select({
+            id: itemVariants.id,
+            itemId: itemVariants.itemId,
+            variantCode: itemVariants.variantCode,
+            nameAr: itemVariants.nameAr,
+            nameEn: itemVariants.nameEn,
+            priceDelta: itemVariants.priceDelta,
+            isActive: itemVariants.isActive,
+          })
+          .from(itemVariants)
+          .where(
+            and(
+              eq(itemVariants.tenantId, context.tenantId),
+              inArray(itemVariants.itemId, uniqueItemIds),
+              eq(itemVariants.isActive, true)
+            )
+          ),
+      ]);
+
+      const itemMap = new Map(catalogItems.map((i) => [i.id, i]));
+      const branchPriceMap = new Map(branchPriceRows.map((bp) => [bp.itemId, bp]));
+      const variantsByItem = new Map<string, typeof variantRows>();
+      for (const v of variantRows) {
+        const arr = variantsByItem.get(v.itemId) ?? [];
+        arr.push(v);
+        variantsByItem.set(v.itemId, arr);
+      }
+
+      const callerPerms = context.scopes ?? [];
+      const canApplyDiscount =
+        callerPerms.includes('*') ||
+        callerPerms.includes('sales.manage') ||
+        callerPerms.includes('sales.discount.apply') ||
+        callerPerms.includes('sales.order.discount');
+
       let subtotal = 0;
       let totalTax = 0;
       let totalDiscount = 0;
 
       const preparedLines = dto.lines.map((l) => {
-        const qty = parseFloat(l.quantity);
-        const unitPrice = parseFloat(l.unitPrice);
-        const discount = parseFloat(l.discountAmount || '0.0000');
-        const lineNet = Math.max(0, qty * unitPrice - discount);
-        const lineTax = lineNet * 0.15; // 15% Saudi Standard VAT
-        const lineTotal = lineNet + lineTax;
+        const catalogItem = itemMap.get(l.itemId);
+        if (!catalogItem) {
+          throw new NotFoundException(`الصنف المحدد '${l.itemId}' غير موجود في كتالوج المنشأة`);
+        }
+        if (
+          catalogItem.legalEntityOwnerId &&
+          catalogItem.legalEntityOwnerId !== dto.legalEntityId
+        ) {
+          throw new ForbiddenException(
+            `الصنف '${catalogItem.nameAr}' لا ينتمي إلى المنشأة القانونية المحددة للطلب`
+          );
+        }
+        if (!catalogItem.isActive || catalogItem.isArchived || !catalogItem.isSold) {
+          throw new BadRequestException(`الصنف '${catalogItem.nameAr}' غير نشط أو غير متاح للبيع`);
+        }
 
-        subtotal += lineNet;
-        totalTax += lineTax;
-        totalDiscount += discount;
+        const branchPrice = branchPriceMap.get(l.itemId);
+        if (branchPrice && branchPrice.isAvailable === false) {
+          throw new BadRequestException(`الصنف '${catalogItem.nameAr}' غير متاح للبيع في هذا الفرع`);
+        }
+
+        const qty = parseFloat(l.quantity);
+        if (!Number.isFinite(qty) || qty <= 0) {
+          throw new BadRequestException('الكمية يجب أن تكون رقماً موجباً');
+        }
+
+        // Authoritative unit price from Branch Override -> Catalog Default (client unitPrice is NEVER trusted)
+        const authoritativeUnitPrice = branchPrice
+          ? parseFloat(branchPrice.price)
+          : parseFloat(catalogItem.defaultPrice);
+        if (!Number.isFinite(authoritativeUnitPrice) || authoritativeUnitPrice < 0) {
+          throw new BadRequestException(`السعر المعتمد للصنف '${catalogItem.nameAr}' غير صالح`);
+        }
+
+        // Authoritative modifier/variant pricing (reject client-tampered priceDelta)
+        const itemVariantList = variantsByItem.get(l.itemId) ?? [];
+        let modifierTotalPerUnit = 0;
+        const authoritativeModifiers = (l.modifiers || []).map((m) => {
+          const modQty = Number(m.quantity ?? 1);
+          if (!Number.isInteger(modQty) || modQty < 1) {
+            throw new BadRequestException('كمية الإضافة يجب أن تكون عدداً صحيحاً موجباً (1 فأكثر)');
+          }
+          const matchedVariant = itemVariantList.find(
+            (v) =>
+              v.nameAr === m.modifierNameAr ||
+              (m.modifierNameEn && v.nameEn === m.modifierNameEn)
+          );
+          let authoritativeDelta = 0;
+          if (matchedVariant) {
+            authoritativeDelta = parseFloat(matchedVariant.priceDelta);
+          } else {
+            const requestedDelta = parseFloat(String(m.priceDelta ?? '0'));
+            if (!Number.isFinite(requestedDelta) || Math.abs(requestedDelta) > 0.0001) {
+              throw new BadRequestException(
+                `الإضافة '${m.modifierNameAr}' غير مسجلة في كتالوج الصنف ولا يمكن تعديل سعرها من العميل`
+              );
+            }
+          }
+          modifierTotalPerUnit += modQty * authoritativeDelta;
+          return {
+            modifierNameAr: m.modifierNameAr,
+            modifierNameEn: m.modifierNameEn || '',
+            priceDelta: authoritativeDelta.toFixed(4),
+            quantity: Math.max(1, Math.round(modQty)),
+          };
+        });
+
+        const lineGross = qty * (authoritativeUnitPrice + modifierTotalPerUnit);
+
+        const discount = parseFloat(l.discountAmount || '0.0000');
+        if (!Number.isFinite(discount) || discount < 0) {
+          throw new BadRequestException('قيمة الخصم غير صالحة');
+        }
+        if (discount > lineGross + 0.0001) {
+          throw new BadRequestException('قيمة الخصم لا يمكن أن تتجاوز إجمالي السطر');
+        }
+        if (discount > 0.0001 && !canApplyDiscount) {
+          throw new ForbiddenException('لا تملك صلاحية تطبيق خصومات على المبيعات');
+        }
+
+        const lineNet = Number(Math.max(0, lineGross - discount).toFixed(4));
+
+        // Authoritative VAT rate from catalog item (explicitly preserves 0.0000 zero-rated/exempt)
+        const rawTaxRate = catalogItem.taxRate;
+        const taxRate =
+          rawTaxRate === null || rawTaxRate === undefined || String(rawTaxRate).trim() === ''
+            ? 0.15
+            : Number(rawTaxRate);
+        if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 1) {
+          throw new BadRequestException(`نسبة الضريبة غير صالحة للصنف '${catalogItem.nameAr}'`);
+        }
+
+        const lineTax = Number((lineNet * taxRate).toFixed(4));
+        const lineTotal = Number((lineNet + lineTax).toFixed(4));
+
+        subtotal = Number((subtotal + lineNet).toFixed(4));
+        totalTax = Number((totalTax + lineTax).toFixed(4));
+        totalDiscount = Number((totalDiscount + discount).toFixed(4));
 
         return {
           itemId: l.itemId,
           uomId: l.uomId,
           quantity: l.quantity,
-          unitPrice: l.unitPrice,
+          unitPrice: authoritativeUnitPrice.toFixed(4),
           discountAmount: discount.toFixed(4),
           taxAmount: lineTax.toFixed(4),
           lineTotal: lineTotal.toFixed(4),
-          modifiers: l.modifiers || [],
+          modifiers: authoritativeModifiers,
         };
       });
 
-      const grandTotal = subtotal + totalTax;
+      const grandTotal = Number((subtotal + totalTax).toFixed(4));
 
       const paidTotal = dto.payments?.reduce((acc, p) => acc + parseFloat(p.amount), 0) || 0;
       const initialStatus =
@@ -1430,56 +1587,126 @@ export class SalesService {
         }
       }
 
-      // 8. If payments < grandTotal: record remaining receivable (ذمم عملاء / مبيعات آجلة)
-      const remainingUnpaid = grandTotal - Math.min(paidTotal, grandTotal);
+      // 8. If payments < grandTotal: enforce atomic POS Customer Credit Limit & record AR receivable
+      const remainingUnpaid = Number((grandTotal - Math.min(paidTotal, grandTotal)).toFixed(4));
       if (remainingUnpaid > 0.0001) {
+        if (!dto.customerId) {
+          throw new BadRequestException(
+            'لا يمكن تسجيل مبيعات آجلة أو دفع جزئي بدون تحديد عميل معتمد (customerId)'
+          );
+        }
+
+        // Serialize concurrent credit sales for this customer via FOR UPDATE on business_partners
+        const [lockedCustomer] = await tx
+          .select({
+            id: businessPartners.id,
+            isActive: businessPartners.isActive,
+            isOnHold: businessPartners.isOnHold,
+            legalNameAr: businessPartners.legalNameAr,
+          })
+          .from(businessPartners)
+          .where(
+            and(
+              eq(businessPartners.tenantId, context.tenantId),
+              eq(businessPartners.id, dto.customerId)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (!lockedCustomer) {
+          throw new NotFoundException(`العميل المحدد '${dto.customerId}' غير موجود`);
+        }
+        if (!lockedCustomer.isActive || lockedCustomer.isOnHold) {
+          throw new BadRequestException(
+            `حساب العميل '${lockedCustomer.legalNameAr}' غير نشط أو موقوف ولا يمكن البيع له بالآجل`
+          );
+        }
+
+        const [acctSettings] = await tx
+          .select({
+            creditLimit: partnerCompanySettings.creditLimit,
+            isCreditBlocked: partnerCompanySettings.isCreditBlocked,
+          })
+          .from(partnerCompanySettings)
+          .where(
+            and(
+              eq(partnerCompanySettings.tenantId, context.tenantId),
+              eq(partnerCompanySettings.legalEntityId, dto.legalEntityId),
+              eq(partnerCompanySettings.partnerId, dto.customerId)
+            )
+          )
+          .limit(1);
+
+        if (acctSettings?.isCreditBlocked) {
+          throw new BadRequestException({
+            code: 'CUSTOMER_CREDIT_BLOCKED',
+            message: 'تم إيقاف التعامل الائتماني مع هذا العميل',
+          });
+        }
+
+        // Ensure partner_balances row exists and lock it FOR UPDATE (matches ArSubledgerService)
+        await tx
+          .insert(partnerBalances)
+          .values({
+            tenantId: context.tenantId,
+            legalEntityId: dto.legalEntityId,
+            partnerId: dto.customerId,
+            currency: 'SAR',
+            customerBalance: '0.0000',
+          })
+          .onConflictDoNothing();
+
+        const [curBal] = await tx
+          .select()
+          .from(partnerBalances)
+          .where(
+            and(
+              eq(partnerBalances.tenantId, context.tenantId),
+              eq(partnerBalances.legalEntityId, dto.legalEntityId),
+              eq(partnerBalances.partnerId, dto.customerId),
+              eq(partnerBalances.currency, 'SAR')
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        const currentBalance = parseFloat(curBal?.customerBalance || '0');
+        const creditLimit = parseFloat(acctSettings?.creditLimit || '0');
+
+        if (creditLimit > 0 && currentBalance + remainingUnpaid > creditLimit + 0.0001) {
+          throw new BadRequestException({
+            code: 'CREDIT_LIMIT_EXCEEDED',
+            message: `تجاوز حد الائتمان: الرصيد القائم (${currentBalance.toFixed(2)}) + المبلغ الآجل (${remainingUnpaid.toFixed(2)}) يتجاوز الحد المعتمد (${creditLimit.toFixed(2)})`,
+            currentBalance,
+            requestedCredit: remainingUnpaid,
+            creditLimit,
+          });
+        }
+
+        const newCustBal = (currentBalance + remainingUnpaid).toFixed(4);
+        if (curBal) {
+          await tx
+            .update(partnerBalances)
+            .set({
+              customerBalance: newCustBal,
+              lastTransactionAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(partnerBalances.id, curBal.id));
+        }
+
         journalLines.push({
           mappingKey: DefaultAccountMappingKey.ACCOUNTS_RECEIVABLE,
           branchId: dto.branchId,
-          partnerId: dto.customerId || null,
-          partnerRole: dto.customerId ? 'CUSTOMER' : null,
+          partnerId: dto.customerId,
+          partnerRole: 'CUSTOMER',
           subledgerDocumentType: 'sales_orders',
           subledgerDocumentId: order.id,
           debit: remainingUnpaid.toFixed(4),
           credit: '0.0000',
           description: `مستحق مبيعات آجلة / ذمم عملاء - فاتورة #${order.orderNumber}`,
         });
-
-        // Update customer balance if customerId provided
-        if (dto.customerId) {
-          const [curBal] = await tx
-            .select()
-            .from(partnerBalances)
-            .where(
-              and(
-                eq(partnerBalances.tenantId, context.tenantId),
-                eq(partnerBalances.legalEntityId, dto.legalEntityId),
-                eq(partnerBalances.partnerId, dto.customerId)
-              )
-            )
-            .for('update')
-            .limit(1);
-
-          if (curBal) {
-            const newCustBal = (parseFloat(curBal.customerBalance) + remainingUnpaid).toFixed(4);
-            await tx
-              .update(partnerBalances)
-              .set({
-                customerBalance: newCustBal,
-                lastTransactionAt: new Date(),
-                updatedAt: new Date(),
-              })
-              .where(eq(partnerBalances.id, curBal.id));
-          } else {
-            await tx.insert(partnerBalances).values({
-              tenantId: context.tenantId,
-              legalEntityId: dto.legalEntityId,
-              partnerId: dto.customerId,
-              currency: 'SAR',
-              customerBalance: remainingUnpaid.toFixed(4),
-            });
-          }
-        }
       }
 
       // 9. Revenue Credit Line
@@ -1641,6 +1868,13 @@ export class SalesService {
 
       if (!order) throw new NotFoundException(`Order '${orderId}' not found`);
 
+      if (context.userScopes) {
+        this.opsFramework.verifyScope(context, context.userScopes, {
+          legalEntityId: order.legalEntityId,
+          branchId: order.branchId,
+        });
+      }
+
       if (order.status === OrderStatus.CANCELLED) {
         throw new BadRequestException('الطلب ملغى مسبقاً');
       }
@@ -1664,7 +1898,7 @@ export class SalesService {
           );
       }
 
-      // Record manager void
+      // Record manager void (always authoritative authenticated user; never trust client-spoofed approvedBy)
       const [voidRecord] = await tx
         .insert(orderVoids)
         .values({
@@ -1674,7 +1908,7 @@ export class SalesService {
           reason,
           voidAmount: order.grandTotal,
           voidedBy: context.userId,
-          approvedBy,
+          approvedBy: context.userId,
         })
         .returning();
 
@@ -1841,6 +2075,13 @@ export class SalesService {
 
     if (!orderMeta) {
       throw new NotFoundException(`Order '${orderId}' not found`);
+    }
+
+    if (context.userScopes) {
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: orderMeta.legalEntityId,
+        branchId: orderMeta.branchId,
+      });
     }
 
     return await this.documentNumbering.withAllocatedNumber(

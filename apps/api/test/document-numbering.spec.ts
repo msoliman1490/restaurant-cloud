@@ -180,7 +180,7 @@ describe('Phase 2: Customer-Specific Document Numbering & 20x Concurrency (Stagi
       }).returning();
 
       const [itm] = await tx.insert(items).values({
-        tenantId: t1Id, legalEntityOwnerId: t1Entity1Id, sku: `SKUN-${uniqueSuffix}`, nameAr: 'صنف ترقيم', nameEn: 'Num Item', categoryId: cat!.id, baseUomId: t1UomId, sellingPrice: '100.0000', vatRate: '0.1500', trackInventory: false,
+        tenantId: t1Id, legalEntityOwnerId: t1Entity1Id, sku: `SKUN-${uniqueSuffix}`, nameAr: 'صنف ترقيم', nameEn: 'Num Item', categoryId: cat!.id, baseUomId: t1UomId, defaultPrice: '100.0000', taxRate: '0.1500',
       }).returning();
       t1ItemId = itm!.id;
 

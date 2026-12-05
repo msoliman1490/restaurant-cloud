@@ -171,7 +171,7 @@ describe('Priority 2 — Document Numbering Integration: Final Acceptance Audit 
       uomId = uom!.id;
       const [it] = await tx.insert(items).values({
         tenantId, legalEntityOwnerId: legalEntityId, categoryId: cat!.id, baseUomId: uomId, sku: `SKU-${uniqueSuffix}`, nameAr: 'صنف اختبار', nameEn: 'Test Item',
-        sellingPrice: '100.0000', vatRate: '0.1500', trackInventory: true,
+        defaultPrice: '100.0000', taxRate: '0.1500',
       }).returning();
       itemId = it!.id;
 

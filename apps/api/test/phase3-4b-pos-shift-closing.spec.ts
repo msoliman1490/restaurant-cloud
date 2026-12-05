@@ -413,6 +413,7 @@ describe(
             itemType: 'FINISHED_GOOD',
             baseUomId: uomPcsId,
             defaultCost: '10.0000',
+            defaultPrice: '100.0000',
           })
           .returning();
         item1Id = itm.id;
@@ -689,6 +690,9 @@ describe(
       });
 
       // Apple Pay order: 57.50 SAR
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '50.0000' }).where(eq(items.id, item1Id));
+      });
       await salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: branch1Id,
@@ -711,6 +715,9 @@ describe(
       });
 
       // Cash order: 115 SAR
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '100.0000' }).where(eq(items.id, item1Id));
+      });
       await salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: branch1Id,
@@ -755,6 +762,9 @@ describe(
       });
 
       // Order grandTotal = 20 + 3 VAT = 23 SAR; customer tenders 50 SAR cash -> change 27 SAR
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '20.0000' }).where(eq(items.id, item1Id));
+      });
       const order = await salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: branch1Id,
@@ -777,6 +787,9 @@ describe(
       });
 
       // Partial cash refund of 10 SAR
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '100.0000' }).where(eq(items.id, item1Id));
+      });
       await salesService.refundSalesOrder(sysCtx, order.id, {
         refundAmount: '10.0000',
         reason: 'استرجاع جزئي للعميل',
@@ -1372,6 +1385,9 @@ describe(
       });
 
       // 1. Cash Sale: Bill = 69 (60 + 9 VAT), customer pays 100 -> Change 31 -> Net +69
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '20.0000' }).where(eq(items.id, item1Id));
+      });
       const ord1 = await salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: brRecon.id,

@@ -437,6 +437,7 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
           nameEn: 'Classic Burger Meal',
           baseUomId: uomPcsId,
           defaultCost: '10.0000',
+          defaultPrice: '30.0000',
         })
         .returning();
       burgerItemId = burger.id;
@@ -581,6 +582,9 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
       const orderNumber = `ORD-SPLIT-${Date.now().toString().slice(-6)}`;
 
       // 100 SAR subtotal + 15 SAR VAT = 115 SAR grand total
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '30.0003' }).where(eq(items.id, burgerItemId));
+      });
       const orderResult = await salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: branch1Id,
@@ -635,6 +639,9 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
   describe('3. Delivery Aggregators Channel Integration', () => {
     it('3.1 should route delivery aggregator orders to AGGREGATOR_RECEIVABLE account', async () => {
       const orderNumber = `ORD-AGG-${Date.now().toString().slice(-6)}`;
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '40.0000' }).where(eq(items.id, burgerItemId));
+      });
 
       const orderResult = await salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
@@ -678,10 +685,14 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
       const orderNumber = `ORD-ONACC-${Date.now().toString().slice(-6)}`;
 
       // 100 subtotal + 15 tax = 115 grand total. Paid 40, unpaid 75.
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '100.0000' }).where(eq(items.id, burgerItemId));
+      });
       const orderResult = await salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: branch1Id,
         deviceId: device1Id,
+        customerId: customerPartnerId,
         orderNumber,
         orderType: OrderType.TAKEAWAY,
         channel: OrderChannel.POS,
@@ -718,6 +729,9 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
   // =========================================================================
   describe('5. Sales Returns with Restocking & COGS Reversal', () => {
     it('5.1 should refund order, reverse sales/VAT, restore inventory and reverse COGS when restockInventory = true', async () => {
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx.update(items).set({ defaultPrice: '30.0000' }).where(eq(items.id, burgerItemId));
+      });
       const orderNumber = `ORD-REF-${Date.now().toString().slice(-6)}`;
 
       // Initial sale: 2 burgers @ 30 SAR = 60 + 9 tax = 69 SAR
@@ -1094,7 +1108,11 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
       const idempotencyKey = `idem-key-${Date.now()}`;
 
       // First request
-      const firstResult = await salesService.createSalesOrder(sysCtx, {
+      const firstResult = await (async () => {
+        await dbService.withTenantContext(sysCtx, async (tx) => {
+          await tx.update(items).set({ defaultPrice: '20.0000' }).where(eq(items.id, burgerItemId));
+        });
+        return salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: branch1Id,
         deviceId: device1Id,
@@ -1118,6 +1136,7 @@ describe('Restaurant Cloud — Phase 3.4A: POS Sales, Multi-Tender, Returns & CO
           },
         ],
       });
+      })();
 
       expect(firstResult.id).toBeDefined();
 

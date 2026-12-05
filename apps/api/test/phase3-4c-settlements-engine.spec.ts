@@ -176,6 +176,12 @@ describe(
       channel?: OrderChannel;
       branchId?: string;
     }) {
+      await dbService.withTenantContext(sysCtx, async (tx) => {
+        await tx
+          .update(items)
+          .set({ defaultPrice: params.unitPrice })
+          .where(eq(items.id, item1Id));
+      });
       return salesService.createSalesOrder(sysCtx, {
         legalEntityId: legalEntity1Id,
         branchId: params.branchId || branch1Id,
@@ -448,6 +454,7 @@ describe(
             itemType: 'FINISHED_GOOD',
             baseUomId: uomPcsId,
             defaultCost: '10.0000',
+            defaultPrice: '100.0000',
           })
           .returning();
         item1Id = itm!.id;

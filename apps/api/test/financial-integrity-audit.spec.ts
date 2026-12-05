@@ -134,7 +134,7 @@ describe('Financial Integrity, 10x Concurrency Idempotency & Draft Safety Audit 
         }).returning();
 
         const [itm] = await tx.insert(items).values({
-          tenantId, legalEntityOwnerId: legalEntityId, sku: `SKU-${uniqueSuffix}`, nameAr: 'وجبة اختبار', nameEn: 'Audit Meal', categoryId: cat!.id, baseUomId: uomId, sellingPrice: '100.0000', vatRate: '0.1500', trackInventory: false,
+          tenantId, legalEntityOwnerId: legalEntityId, sku: `SKU-${uniqueSuffix}`, nameAr: 'وجبة اختبار', nameEn: 'Audit Meal', categoryId: cat!.id, baseUomId: uomId, defaultPrice: '100.0000', taxRate: '0.1500',
         }).returning();
         itemId = itm!.id;
 

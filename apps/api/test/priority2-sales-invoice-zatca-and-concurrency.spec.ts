@@ -225,9 +225,8 @@ describe('Priority 2 Final Closure — SALES_INVOICE + GL + ZATCA & Full-Matrix 
           sku: `SKU-${uniqueSuffix}`,
           nameAr: 'صنف اختبار الإغلاق',
           nameEn: 'Closure Test Item',
-          sellingPrice: '100.0000',
-          vatRate: '0.1500',
-          trackInventory: true,
+          defaultPrice: '100.0000',
+          taxRate: '0.1500',
         })
         .returning();
       itemId = it!.id;
@@ -661,8 +660,8 @@ describe('Priority 2 Final Closure — SALES_INVOICE + GL + ZATCA & Full-Matrix 
             orderNumber: `CONC-ONL-${i}`,
             orderType: 'DELIVERY',
             channel: 'ONLINE',
-            lines: [{ itemId, uomId, quantity: '1.0000', unitPrice: '50.0000' }],
-            payments: [{ paymentMethod: 'CASH', amount: '57.5000' }],
+            lines: [{ itemId, uomId, quantity: '1.0000', unitPrice: '100.0000' }],
+            payments: [{ paymentMethod: 'CASH', amount: '115.0000' }],
           },
         })
       )
@@ -688,8 +687,8 @@ describe('Priority 2 Final Closure — SALES_INVOICE + GL + ZATCA & Full-Matrix 
             orderNumber: `CONC-POS-${i}`,
             orderType: 'TAKEAWAY',
             channel: 'POS',
-            lines: [{ itemId, uomId, quantity: '1.0000', unitPrice: '50.0000' }],
-            payments: [{ paymentMethod: 'CASH', amount: '57.5000' }],
+            lines: [{ itemId, uomId, quantity: '1.0000', unitPrice: '100.0000' }],
+            payments: [{ paymentMethod: 'CASH', amount: '115.0000' }],
           },
         })
       )

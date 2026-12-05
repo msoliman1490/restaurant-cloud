@@ -428,6 +428,8 @@ export class SaasService {
           }),
         });
 
+        invalidateTenantCache(paymentRow.tenantId);
+
         return {
           idempotent: false,
           status: 'SUCCEEDED',
@@ -513,6 +515,7 @@ export class SaasService {
         afterState: JSON.stringify({ reason: reason || 'Cancelled by tenant owner' }),
       });
 
+      invalidateTenantCache(context.tenantId);
       return updated;
     });
   }

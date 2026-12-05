@@ -14,6 +14,10 @@ import { TenantContextGuard } from '../../common/guards/tenant-context.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { Public } from '../../common/decorators/public.decorator';
+import {
+  AllowBillingAccess,
+  AllowExpiredReadOnly,
+} from '../../common/decorators/subscription-access.decorator';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import { TenantContext } from '@restaurant-cloud/domain-kernel';
 
@@ -94,6 +98,8 @@ export class SaasController {
   }
 
   @Get('subscription')
+  @AllowBillingAccess()
+  @AllowExpiredReadOnly()
   @UseGuards(TenantContextGuard, PermissionsGuard)
   @RequirePermissions('tenant.read')
   async getSubscriptionOverview(@CurrentContext() context: TenantContext) {
@@ -102,6 +108,7 @@ export class SaasController {
   }
 
   @Post('billing/checkout')
+  @AllowBillingAccess()
   @UseGuards(TenantContextGuard, PermissionsGuard)
   @RequirePermissions('tenant.manage')
   async createCheckout(
@@ -114,6 +121,7 @@ export class SaasController {
   }
 
   @Post('subscription/cancel')
+  @AllowBillingAccess()
   @UseGuards(TenantContextGuard, PermissionsGuard)
   @RequirePermissions('tenant.manage')
   async cancelSubscription(
@@ -126,6 +134,7 @@ export class SaasController {
   }
 
   @Patch('subscription/auto-renew')
+  @AllowBillingAccess()
   @UseGuards(TenantContextGuard, PermissionsGuard)
   @RequirePermissions('tenant.manage')
   async toggleAutoRenew(

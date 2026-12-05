@@ -14,6 +14,10 @@ import { TenantContextGuard } from '../../common/guards/tenant-context.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { Public } from '../../common/decorators/public.decorator';
+import {
+  AllowBillingAccess,
+  AllowExpiredReadOnly,
+} from '../../common/decorators/subscription-access.decorator';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import {
   LoginRequestSchema,
@@ -88,6 +92,8 @@ export class AuthController {
   }
 
   @Get('auth/me')
+  @AllowBillingAccess()
+  @AllowExpiredReadOnly()
   @UseGuards(TenantContextGuard)
   async getMe(@CurrentContext() context: TenantContext) {
     const data = await this.authService.getMe(context);

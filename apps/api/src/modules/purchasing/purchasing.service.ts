@@ -3,6 +3,7 @@ import {
   ConflictException,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Optional,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
@@ -10,6 +11,7 @@ import { AuditService } from '../audit/audit.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { PostingEngineService } from '../accounting/posting-engine.service';
 import { DocumentNumberingService } from '../../common/operations/document-numbering.service';
+import { OperationsFrameworkService } from '../../common/operations/operations-framework.service';
 import {
   purchaseRequests,
   purchaseRequestLines,
@@ -56,15 +58,31 @@ import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 @Injectable()
 export class PurchasingService {
   private readonly documentNumbering: DocumentNumberingService;
+  private readonly opsFramework: OperationsFrameworkService;
 
   constructor(
     private readonly dbService: DatabaseService,
     private readonly auditService: AuditService,
     private readonly inventoryService: InventoryService,
     private readonly postingEngineService: PostingEngineService,
-    @Optional() documentNumbering?: DocumentNumberingService
+    @Optional() documentNumbering?: DocumentNumberingService,
+    @Optional() opsFramework?: OperationsFrameworkService
   ) {
     this.documentNumbering = documentNumbering ?? new DocumentNumberingService(dbService, auditService);
+    this.opsFramework = opsFramework ?? new OperationsFrameworkService(dbService, auditService);
+  }
+
+  private enforcePurchasingScope(
+    context: TenantContext,
+    target: { legalEntityId?: string | null; branchId?: string | null; warehouseId?: string | null }
+  ): void {
+    if (context.userScopes) {
+      this.opsFramework.verifyScope(context, context.userScopes, {
+        legalEntityId: target.legalEntityId ?? undefined,
+        branchId: target.branchId ?? undefined,
+        warehouseId: target.warehouseId ?? undefined,
+      });
+    }
   }
 
   // ==================================================================
@@ -75,6 +93,10 @@ export class PurchasingService {
     context: TenantContext,
     dto: CreatePurchaseRequest & { saveAsDraft?: boolean; idempotencyKey?: string }
   ) {
+    this.enforcePurchasingScope(context, {
+      legalEntityId: dto.legalEntityId,
+      warehouseId: dto.warehouseId,
+    });
     let effectiveNumber = dto.requestNumber;
     if (dto.requestNumber === 'AUTO') {
       const alloc = await this.documentNumbering.allocateNextNumber(context, {
@@ -86,6 +108,9 @@ export class PurchasingService {
     }
 
     return await this.dbService.withTenantContext(context, async (tx) => {
+      if (dto.warehouseId && context.userScopes) {
+        await this.opsFramework.verifyWarehouseScope(tx, context, dto.warehouseId, dto.legalEntityId);
+      }
       if (dto.idempotencyKey) {
         const [existingIdemp] = await tx
           .select()
@@ -203,6 +228,10 @@ export class PurchasingService {
       if (!pr) {
         throw new NotFoundException(`Purchase request '${requestId}' not found`);
       }
+      this.enforcePurchasingScope(context, {
+        legalEntityId: pr.legalEntityId,
+        warehouseId: pr.warehouseId,
+      });
 
       if (pr.status !== PurchaseRequestStatus.DRAFT) {
         throw new ConflictException(
@@ -344,6 +373,10 @@ export class PurchasingService {
       if (!pr) {
         throw new NotFoundException(`Purchase request '${requestId}' not found`);
       }
+      this.enforcePurchasingScope(context, {
+        legalEntityId: pr.legalEntityId,
+        warehouseId: pr.warehouseId,
+      });
 
       const lines = await tx
         .select()
@@ -385,6 +418,10 @@ export class PurchasingService {
       if (!pr) {
         throw new NotFoundException(`Purchase request '${requestId}' not found`);
       }
+      this.enforcePurchasingScope(context, {
+        legalEntityId: pr.legalEntityId,
+        warehouseId: pr.warehouseId,
+      });
 
       if (
         pr.status !== PurchaseRequestStatus.DRAFT &&
@@ -439,6 +476,10 @@ export class PurchasingService {
       if (!pr) {
         throw new NotFoundException(`Purchase request '${requestId}' not found`);
       }
+      this.enforcePurchasingScope(context, {
+        legalEntityId: pr.legalEntityId,
+        warehouseId: pr.warehouseId,
+      });
 
       if (
         pr.status !== PurchaseRequestStatus.DRAFT &&
@@ -493,10 +534,11 @@ export class PurchasingService {
       throw new BadRequestException('supplierId is required to convert a purchase request to PO');
     }
 
-    const [prMeta] = await this.dbService.withTenantContext(context, async (tx) =>
-      tx
+    const [prMeta] = await this.dbService.withTenantContext(context, async (tx) => {
+      const rows = await tx
         .select({
           legalEntityId: purchaseRequests.legalEntityId,
+          warehouseId: purchaseRequests.warehouseId,
         })
         .from(purchaseRequests)
         .where(
@@ -505,8 +547,17 @@ export class PurchasingService {
             eq(purchaseRequests.id, requestId)
           )
         )
-        .limit(1)
-    );
+        .limit(1);
+      const pr = rows[0];
+      if (pr && context.userScopes) {
+        if (pr.warehouseId) {
+          await this.opsFramework.verifyWarehouseScope(tx, context, pr.warehouseId, pr.legalEntityId);
+        } else {
+          this.enforcePurchasingScope(context, { legalEntityId: pr.legalEntityId });
+        }
+      }
+      return rows;
+    });
 
     if (!prMeta) {
       throw new NotFoundException(`Purchase request '${requestId}' not found`);
@@ -696,6 +747,10 @@ export class PurchasingService {
   // ==================================================================
 
   async createPurchaseOrder(context: TenantContext, dto: CreatePurchaseOrder) {
+    this.enforcePurchasingScope(context, {
+      legalEntityId: dto.legalEntityId,
+      warehouseId: dto.warehouseId,
+    });
     return await this.documentNumbering.withAllocatedNumber(
       context,
       {
@@ -705,6 +760,9 @@ export class PurchasingService {
       },
       async (allocatedOrderNumber) => {
         return await this.dbService.withTenantContext(context, async (tx) => {
+          if (dto.warehouseId && context.userScopes) {
+            await this.opsFramework.verifyWarehouseScope(tx, context, dto.warehouseId, dto.legalEntityId);
+          }
           // Calculate totals
       let subtotal = 0;
       let taxTotal = 0;
@@ -799,6 +857,10 @@ export class PurchasingService {
       if (!po) {
         throw new NotFoundException(`Purchase order '${orderId}' not found`);
       }
+      this.enforcePurchasingScope(context, {
+        legalEntityId: po.legalEntityId,
+        warehouseId: po.warehouseId,
+      });
       if (po.status !== PurchaseOrderStatus.DRAFT) {
         throw new ConflictException(
           `Purchase order '${po.orderNumber}' cannot be approved from status '${po.status}'`
@@ -849,6 +911,10 @@ export class PurchasingService {
       if (!po) {
         throw new NotFoundException(`Purchase order '${orderId}' not found`);
       }
+      this.enforcePurchasingScope(context, {
+        legalEntityId: po.legalEntityId,
+        warehouseId: po.warehouseId,
+      });
       if (
         po.status === PurchaseOrderStatus.COMPLETED ||
         po.status === PurchaseOrderStatus.PARTIALLY_RECEIVED ||
@@ -1005,6 +1071,10 @@ export class PurchasingService {
   // ==================================================================
 
   async receiveGoods(context: TenantContext, dto: CreateGoodsReceipt) {
+    this.enforcePurchasingScope(context, {
+      legalEntityId: dto.legalEntityId,
+      warehouseId: dto.warehouseId,
+    });
     return await this.documentNumbering.withAllocatedNumber(
       context,
       {
@@ -1014,6 +1084,9 @@ export class PurchasingService {
       },
       async (allocatedReceiptNumber) => {
         return await this.dbService.withTenantContext(context, async (tx) => {
+          if (dto.warehouseId && context.userScopes) {
+            await this.opsFramework.verifyWarehouseScope(tx, context, dto.warehouseId, dto.legalEntityId);
+          }
           if (dto.purchaseOrderId) {
         const [po] = await tx
           .select()
@@ -1247,6 +1320,21 @@ export class PurchasingService {
   // ==================================================================
 
   async createSupplierInvoice(context: TenantContext, dto: CreateSupplierInvoice) {
+    this.enforcePurchasingScope(context, {
+      legalEntityId: dto.legalEntityId,
+    });
+    if (dto.allowVarianceOverride) {
+      const perms = context.scopes ?? [];
+      const canOverride =
+        perms.includes('*') ||
+        perms.includes('purchasing.manage') ||
+        perms.includes('purchasing.invoice.override_variance');
+      if (!canOverride) {
+        throw new ForbiddenException(
+          'لا تملك صلاحية تجاوز فرق السعر في المطابقة الثلاثية (purchasing.invoice.override_variance).'
+        );
+      }
+    }
     return await this.documentNumbering.withAllocatedNumber(
       context,
       {
@@ -1757,6 +1845,10 @@ export class PurchasingService {
   // ==================================================================
 
   async createPurchaseReturn(context: TenantContext, dto: CreatePurchaseReturn) {
+    this.enforcePurchasingScope(context, {
+      legalEntityId: dto.legalEntityId,
+      warehouseId: dto.warehouseId,
+    });
     return await this.documentNumbering.withAllocatedNumber(
       context,
       {
@@ -1766,6 +1858,9 @@ export class PurchasingService {
       },
       async (allocatedReturnNumber) => {
         return await this.dbService.withTenantContext(context, async (tx) => {
+          if (dto.warehouseId && context.userScopes) {
+            await this.opsFramework.verifyWarehouseScope(tx, context, dto.warehouseId, dto.legalEntityId);
+          }
           let resolvedWarehouseId = dto.warehouseId || null;
 
       if (dto.goodsReceiptId) {
@@ -2108,6 +2203,9 @@ export class PurchasingService {
   // ==================================================================
 
   async createSupplierPayment(context: TenantContext, dto: CreateSupplierPaymentRequest) {
+    this.enforcePurchasingScope(context, {
+      legalEntityId: dto.legalEntityId,
+    });
     return await this.documentNumbering.withAllocatedNumber(
       context,
       {

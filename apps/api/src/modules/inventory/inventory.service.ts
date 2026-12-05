@@ -3,6 +3,7 @@ import {
   ConflictException,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Optional,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
@@ -3976,6 +3977,20 @@ export class InventoryService {
       if (!warehouse) {
         throw new NotFoundException('المستودع المحدد غير موجود');
       }
+      if (
+        (dto as { legalEntityId?: string }).legalEntityId &&
+        warehouse.legalEntityId &&
+        (dto as { legalEntityId?: string }).legalEntityId !== warehouse.legalEntityId
+      ) {
+        throw new ForbiddenException('المستودع المحدد لا ينتمي إلى المنشأة القانونية المرسلة في الطلب');
+      }
+      if (context.userScopes) {
+        this.opsFramework.verifyScope(context, context.userScopes, {
+          legalEntityId: warehouse.legalEntityId ?? undefined,
+          branchId: warehouse.branchId ?? undefined,
+          warehouseId: warehouse.id,
+        });
+      }
       if (warehouse.status !== 'ACTIVE') {
         throw new BadRequestException('المستودع المحدد غير نشط حالياً');
       }
@@ -4188,6 +4203,20 @@ export class InventoryService {
 
       if (!warehouse) {
         throw new NotFoundException('المستودع المحدد غير موجود');
+      }
+      if (
+        (dto as { legalEntityId?: string }).legalEntityId &&
+        warehouse.legalEntityId &&
+        (dto as { legalEntityId?: string }).legalEntityId !== warehouse.legalEntityId
+      ) {
+        throw new ForbiddenException('المستودع المحدد لا ينتمي إلى المنشأة القانونية المرسلة في الطلب');
+      }
+      if (context.userScopes) {
+        this.opsFramework.verifyScope(context, context.userScopes, {
+          legalEntityId: warehouse.legalEntityId ?? undefined,
+          branchId: warehouse.branchId ?? undefined,
+          warehouseId: warehouse.id,
+        });
       }
       if (warehouse.status !== 'ACTIVE') {
         throw new BadRequestException('المستودع المحدد غير نشط حالياً');
